@@ -1,6 +1,6 @@
 use std::{
     collections::{
-        btree_map,
+        btree_map::Entry,
         BTreeMap,
     },
     mem,
@@ -15,6 +15,7 @@ use std::{
 use anyhow::Context;
 use common::{
     components::{
+        CanonicalizedComponentModulePath,
         ComponentId,
         Reference,
         Resource,
@@ -43,12 +44,20 @@ use model::{
             EnvVarValue,
         },
         EnvironmentVariablesModel,
+        PreloadedEnvironmentVariables,
+        ENVIRONMENT_VARIABLES_TABLE,
     },
     modules::{
         types::ModuleMetadata,
         ModuleModel,
     },
-    source_packages::SourcePackageModel,
+    source_packages::{
+        types::{
+            SourcePackage,
+            SourcePackageId,
+        },
+        SourcePackageModel,
+    },
     udf_config::UdfConfigModel,
 };
 use parking_lot::Mutex;
@@ -68,10 +77,16 @@ use udf::environment::{
     CONVEX_ORIGIN,
     CONVEX_SITE,
 };
-use value::identifier::Identifier;
+use value::{
+    identifier::Identifier,
+    TableNamespace,
+};
 
 use crate::{
-    context_cache::ContextReadSet,
+    context_cache::{
+        ContextCache,
+        ContextReadSet,
+    },
     environment::{
         action::task::TaskRequestEnum,
         helpers::{
@@ -79,10 +94,7 @@ use crate::{
             PerformanceApi,
             Phase,
         },
-        udf::{
-            capture_context_read_set,
-            phase::MaybeSnooped,
-        },
+        udf::phase::MaybeSnooped,
         ModuleCodeCacheResult,
     },
     module_cache::{
@@ -119,7 +131,7 @@ struct ComponentEnvCtx {
 
 enum ActionPreloaded<RT: Runtime> {
     Created {
-        tx: Transaction<RT>,
+        tx: MaybeSnooped<RT>,
         module_loader: Arc<dyn ModuleCache<RT>>,
         default_system_env_vars: BTreeMap<EnvVarName, EnvVarValue>,
         resources: Arc<Mutex<BTreeMap<Reference, Resource>>>,
@@ -128,6 +140,12 @@ enum ActionPreloaded<RT: Runtime> {
     Preloading,
     Ready {
         module_loader: Arc<dyn ModuleCache<RT>>,
+        module_metadata: BTreeMap<CanonicalizedModulePath, Arc<ParsedDocument<ModuleMetadata>>>,
+        source_packages: BTreeMap<SourcePackageId, Arc<ParsedDocument<SourcePackage>>>,
+        latest_source_package: Option<Arc<ParsedDocument<SourcePackage>>>,
+        initialization_tx: Option<MaybeSnooped<RT>>,
+        preloaded_user_env_vars: Option<PreloadedEnvironmentVariables>,
+        context_reuse_allowed: bool,
         modules: BTreeMap<
             CanonicalizedModulePath,
             (Arc<ParsedDocument<ModuleMetadata>>, Arc<V8ModuleSource>),
@@ -137,6 +155,7 @@ enum ActionPreloaded<RT: Runtime> {
         rng: Option<ChaCha12Rng>,
         import_time_unix_timestamp: Option<UnixTimestamp>,
         performance_api: Option<PerformanceApi>,
+        context_read_set: Option<ContextReadSet>,
     },
 }
 
@@ -155,7 +174,7 @@ impl<RT: Runtime> ActionPhase<RT> {
             phase: Phase::Importing,
             rt,
             preloaded: ActionPreloaded::Created {
-                tx,
+                tx: MaybeSnooped::Tx(tx),
                 module_loader,
                 default_system_env_vars,
                 resources,
@@ -164,20 +183,13 @@ impl<RT: Runtime> ActionPhase<RT> {
         }
     }
 
-    /// Loads what the action needs from its transaction. If
-    /// `capture_read_set` is true, also returns the read set of those reads,
-    /// or `None` if the read set could not be hashed.
     #[fastrace::trace]
-    pub async fn initialize(
-        &mut self,
-        timeout: &mut Timeout<RT>,
-        capture_read_set: bool,
-    ) -> anyhow::Result<Option<ContextReadSet>> {
+    pub async fn initialize(&mut self, timeout: &mut Timeout<RT>) -> anyhow::Result<()> {
         anyhow::ensure!(self.phase == Phase::Importing);
 
         let preloaded = mem::replace(&mut self.preloaded, ActionPreloaded::Preloading);
         let ActionPreloaded::Created {
-            tx,
+            mut tx,
             module_loader,
             default_system_env_vars,
             resources,
@@ -188,13 +200,8 @@ impl<RT: Runtime> ActionPhase<RT> {
         };
 
         let component_id = self.component;
-        let (preloaded, read_set) = timeout
+        let preloaded = timeout
             .with_release_permit(PauseReason::UdfInitialize, async {
-                let mut tx = if capture_read_set {
-                    MaybeSnooped::SnoopedTx(tx.snoop_reads())
-                } else {
-                    MaybeSnooped::Tx(tx)
-                };
                 let udf_config = UdfConfigModel::new(&mut tx, component_id.into())
                     .get()
                     .await?;
@@ -204,34 +211,60 @@ impl<RT: Runtime> ActionPhase<RT> {
                     .map(|c| ChaCha12Rng::from_seed(c.import_phase_rng_seed));
                 let import_time_unix_timestamp =
                     udf_config.as_ref().map(|c| c.import_phase_unix_timestamp);
-
-                let module_metadata = ModuleModel::new(&mut tx)
+                // Actions can import after the initialization transaction ends. Keep
+                // their source snapshot, but only imports evaluated during initialization
+                // become resident dependencies. Pending writes must remain visible.
+                let pending_modules = ModuleModel::new(&mut tx).has_pending_module(component_id);
+                let mut snapshot_tx = tx.clone_for_snapshot_query();
+                let preload_tx = if pending_modules {
+                    &mut *tx
+                } else {
+                    &mut snapshot_tx
+                };
+                let module_metadata = ModuleModel::new(preload_tx)
                     .get_all_metadata(component_id)
                     .await?;
                 let mut source_packages = BTreeMap::new();
-                let mut modules = BTreeMap::new();
-                for metadata in module_metadata {
-                    if metadata.path.is_system() {
+                // A split deployment may publish a newer Node archive. Only
+                // isolate packages can supply modules for this environment.
+                for metadata in &module_metadata {
+                    if metadata.path.is_system()
+                        || metadata.environment != ModuleEnvironment::Isolate
+                    {
                         continue;
                     }
-                    let source_package = match source_packages.entry(metadata.environment) {
-                        btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                        btree_map::Entry::Vacant(entry) => entry.insert(
-                            SourcePackageModel::new(&mut tx, component_id.into())
-                                .get_latest(metadata.environment)
-                                .await?
-                                .context("source package not found")?,
-                        ),
-                    };
-                    let path = metadata.path.clone();
-                    let module = module_loader
-                        .get_module_with_metadata(&metadata, source_package)
-                        .await?;
-                    modules.insert(path, (metadata, module));
+                    if let Entry::Vacant(entry) = source_packages.entry(metadata.source_package_id)
+                    {
+                        let package = SourcePackageModel::new(preload_tx, component_id.into())
+                            .get(metadata.source_package_id)
+                            .await?;
+                        entry.insert(package);
+                    }
                 }
+                let latest_source_package = if pending_modules {
+                    None
+                } else {
+                    source_packages
+                        .values()
+                        .max_by_key(|package| package.creation_time())
+                        .cloned()
+                };
+                let module_metadata = module_metadata
+                    .into_iter()
+                    .filter(|metadata| !metadata.path.is_system())
+                    .map(|metadata| (metadata.path.clone(), metadata))
+                    .collect();
 
                 {
-                    let loaded_resources = ComponentsModel::new(&mut tx)
+                    // Task resources are only resolved after require_executing.
+                    // Rebuild them per invocation without capturing the complete
+                    // function inventory as an initialization dependency.
+                    let resources_tx = if tx.is_readonly() {
+                        &mut snapshot_tx
+                    } else {
+                        &mut *tx
+                    };
+                    let loaded_resources = ComponentsModel::new(resources_tx)
                         .preload_resources(component_id)
                         .await?;
                     let mut resources = resources.lock();
@@ -251,8 +284,22 @@ impl<RT: Runtime> ActionPhase<RT> {
                         .set(ConvexOrigin::from(url.as_ref()))
                         .map_err(|_| anyhow::anyhow!("convex_origin already set"))?;
                 }
+                let pending_env_vars = tx
+                    .table_mapping()
+                    .namespace(TableNamespace::Global)
+                    .id_if_exists(&ENVIRONMENT_VARIABLES_TABLE)
+                    .is_some_and(|tablet| tx.has_pending_write(tablet));
+                let mut preloaded_user_env_vars = None;
                 if self.component.is_root() {
-                    let user_env_vars = EnvironmentVariablesModel::new(&mut tx).get_all().await?;
+                    preloaded_user_env_vars =
+                        Some(EnvironmentVariablesModel::new(&mut tx).preload().await?);
+                    let user_env_vars = EnvironmentVariablesModel::new(if pending_env_vars {
+                        &mut *tx
+                    } else {
+                        &mut snapshot_tx
+                    })
+                    .get_all()
+                    .await?;
                     env_vars.extend(user_env_vars);
                 } else {
                     // Non-root components with an HTTP prefix see a prefixed
@@ -282,7 +329,15 @@ impl<RT: Runtime> ActionPhase<RT> {
                         .values()
                         .any(|b| matches!(b, LoadedEnvBinding::DeploymentEnvVar(_)))
                     {
-                        EnvironmentVariablesModel::new(&mut tx).get_all().await?
+                        preloaded_user_env_vars =
+                            Some(EnvironmentVariablesModel::new(&mut tx).preload().await?);
+                        EnvironmentVariablesModel::new(if pending_env_vars {
+                            &mut *tx
+                        } else {
+                            &mut snapshot_tx
+                        })
+                        .get_all()
+                        .await?
                     } else {
                         BTreeMap::new()
                     };
@@ -292,78 +347,217 @@ impl<RT: Runtime> ActionPhase<RT> {
                     })
                 };
 
-                let read_set = match tx {
-                    MaybeSnooped::SnoopedTx(tx) => {
-                        let (mut tx, reads) = tx.finish_snoop();
-                        capture_context_read_set(reads, &mut tx).await?
-                    },
-                    MaybeSnooped::Tx(_) => None,
-                };
-                Ok((
-                    ActionPreloaded::Ready {
-                        module_loader,
-                        modules,
-                        env_vars,
-                        component_env,
-                        rng,
-                        import_time_unix_timestamp,
-                        performance_api: import_time_unix_timestamp.map(PerformanceApi::new),
-                    },
-                    read_set,
-                ))
+                Ok(ActionPreloaded::Ready {
+                    module_loader,
+                    module_metadata,
+                    source_packages,
+                    latest_source_package,
+                    initialization_tx: Some(tx),
+                    preloaded_user_env_vars,
+                    context_reuse_allowed: true,
+                    modules: BTreeMap::new(),
+                    env_vars,
+                    component_env,
+                    rng,
+                    import_time_unix_timestamp,
+                    performance_api: import_time_unix_timestamp.map(PerformanceApi::new),
+                    context_read_set: None,
+                })
             })
             .await?;
         self.preloaded = preloaded;
 
-        Ok(read_set)
+        Ok(())
     }
 
     pub fn component(&self) -> ComponentId {
         self.component
     }
 
-    pub fn get_module(
+    pub fn snoop_reads(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.phase == Phase::Importing);
+        let preloaded = mem::replace(&mut self.preloaded, ActionPreloaded::Preloading);
+        let (tx, module_loader, default_system_env_vars, resources, convex_origin) = match preloaded
+        {
+            ActionPreloaded::Created {
+                tx,
+                module_loader,
+                default_system_env_vars,
+                resources,
+                convex_origin,
+            } => (
+                tx,
+                module_loader,
+                default_system_env_vars,
+                resources,
+                convex_origin,
+            ),
+            preloaded => {
+                self.preloaded = preloaded;
+                anyhow::bail!("Phase not initialized");
+            },
+        };
+        let tx = match tx {
+            MaybeSnooped::Tx(tx) => MaybeSnooped::SnoopedTx(tx.snoop_reads()),
+            MaybeSnooped::SnoopedTx(tx) => {
+                self.preloaded = ActionPreloaded::Created {
+                    tx: MaybeSnooped::SnoopedTx(tx),
+                    module_loader,
+                    default_system_env_vars,
+                    resources,
+                    convex_origin,
+                };
+                anyhow::bail!("Called snoop_reads while already snooping")
+            },
+        };
+        self.preloaded = ActionPreloaded::Created {
+            tx,
+            module_loader,
+            default_system_env_vars,
+            resources,
+            convex_origin,
+        };
+        Ok(())
+    }
+
+    pub async fn validate_context_read_set(
+        &mut self,
+        read_set: &ContextReadSet,
+        timeout: &mut Timeout<RT>,
+    ) -> anyhow::Result<bool> {
+        let ActionPreloaded::Created { tx, .. } = &mut self.preloaded else {
+            anyhow::bail!("Phase not initialized");
+        };
+        // Validation hashes are initialization work. If the future blocks,
+        // `with_release_permit` releases the active-JavaScript permit and excludes
+        // only that blocked interval from the user timeout.
+        timeout
+            .with_release_permit(
+                PauseReason::UdfInitialize,
+                ContextCache::validate_and_apply_context_read_set(tx, read_set),
+            )
+            .await
+    }
+
+    pub fn context_reuse_allowed(&self) -> bool {
+        matches!(
+            &self.preloaded,
+            ActionPreloaded::Ready {
+                context_reuse_allowed: true,
+                ..
+            }
+        )
+    }
+
+    pub fn take_context_read_set(&mut self) -> anyhow::Result<Option<ContextReadSet>> {
+        let ActionPreloaded::Ready {
+            context_read_set, ..
+        } = &mut self.preloaded
+        else {
+            anyhow::bail!("Phase not initialized");
+        };
+        Ok(context_read_set.take())
+    }
+
+    pub async fn get_module(
         &mut self,
         module_path: &ModulePath,
-        _timeout: &mut Timeout<RT>,
+        timeout: &mut Timeout<RT>,
     ) -> anyhow::Result<Option<(Arc<V8ModuleSource>, ModuleCodeCacheResult)>> {
+        let canonical_path = module_path.clone().canonicalize();
         let ActionPreloaded::Ready {
             ref module_loader,
-            ref modules,
+            ref module_metadata,
+            ref source_packages,
+            ref latest_source_package,
+            ref mut initialization_tx,
+            ref mut context_reuse_allowed,
+            ref mut modules,
             ..
         } = self.preloaded
         else {
             anyhow::bail!("Phase not initialized");
         };
-        let module = modules.get(&module_path.clone().canonicalize());
 
-        let Some((module, source)) = module else {
+        if let Some(tx) = initialization_tx {
+            timeout
+                .with_release_permit(PauseReason::LoadModule, async {
+                    // Include missing paths: a caught failed import is still an
+                    // initialization dependency when that module is later published.
+                    ModuleModel::new(tx)
+                        .get_metadata(CanonicalizedComponentModulePath {
+                            component: self.component,
+                            module_path: canonical_path.clone(),
+                        })
+                        .await
+                })
+                .await?;
+        } else {
+            // Handler-time imports observe execution RNG/time and can expand a
+            // warm module map. Never publish that expanded context with its old reads.
+            *context_reuse_allowed = false;
+        }
+
+        if let Some((module, source)) = modules.get(&canonical_path) {
+            let code_cache_result = module_loader.clone().code_cache_result(module);
+            return Ok(Some((source.clone(), code_cache_result)));
+        }
+
+        let Some(module_metadata) = module_metadata.get(&canonical_path) else {
             return Ok(None);
         };
 
         anyhow::ensure!(
-            module.environment == ModuleEnvironment::Isolate,
+            module_metadata.environment == ModuleEnvironment::Isolate,
             "Trying to execute {:?} in isolate, but it is bundled for {:?}.",
             module_path,
-            module.environment
+            module_metadata.environment
         );
 
-        let code_cache_result = module_loader.clone().code_cache_result(module);
-        Ok(Some((source.clone(), code_cache_result)))
+        let source = timeout
+            .with_release_permit(
+                PauseReason::LoadModule,
+                module_loader.get_module_with_metadata(
+                    module_metadata,
+                    latest_source_package
+                        .as_ref()
+                        .or_else(|| source_packages.get(&module_metadata.source_package_id))
+                        .context("source package not found")?,
+                ),
+            )
+            .await?;
+        let code_cache_result = module_loader.clone().code_cache_result(module_metadata);
+        modules.insert(canonical_path, (module_metadata.clone(), source.clone()));
+        Ok(Some((source, code_cache_result)))
     }
 
-    pub fn begin_execution(&mut self) -> anyhow::Result<()> {
+    pub async fn begin_execution(&mut self, timeout: &mut Timeout<RT>) -> anyhow::Result<()> {
         if self.phase != Phase::Importing {
             anyhow::bail!("Phase was already {:?}", self.phase)
         }
         let ActionPreloaded::Ready {
             ref mut rng,
             ref mut performance_api,
+            ref mut initialization_tx,
+            ref mut context_read_set,
             ..
         } = self.preloaded
         else {
             anyhow::bail!("Phase not initialized");
         };
+        let tx = initialization_tx
+            .take()
+            .context("initialization transaction missing")?;
+        if let MaybeSnooped::SnoopedTx(tx) = tx {
+            let (mut tx, reads) = tx.finish_snoop();
+            *context_read_set = timeout
+                .with_release_permit(
+                    PauseReason::UdfInitialize,
+                    ContextCache::capture_context_read_set(reads, &mut tx),
+                )
+                .await?;
+        }
+        // Do not retain a database transaction across external action work.
         self.phase = Phase::Executing;
         let rng_seed = self.rt.rng().random();
         *rng = Some(ChaCha12Rng::from_seed(rng_seed));
@@ -380,6 +574,8 @@ impl<RT: Runtime> ActionPhase<RT> {
         let ActionPreloaded::Ready {
             ref env_vars,
             ref component_env,
+            ref preloaded_user_env_vars,
+            ref mut initialization_tx,
             ..
         } = self.preloaded
         else {
@@ -393,10 +589,25 @@ impl<RT: Runtime> ActionPhase<RT> {
                 LoadedEnvBinding::Value(s) => {
                     return Ok(Some(s.parse()?));
                 },
-                LoadedEnvBinding::DeploymentEnvVar(env_var) => {
-                    return Ok(component_env.parent_env_vars.get(env_var).cloned());
+                LoadedEnvBinding::DeploymentEnvVar(parent_name) => {
+                    if let Some(tx) = initialization_tx {
+                        return preloaded_user_env_vars
+                            .as_ref()
+                            .context("parent environment not preloaded")?
+                            .get(tx, parent_name);
+                    }
+                    return Ok(component_env.parent_env_vars.get(parent_name).cloned());
                 },
             }
+        }
+        if self.component.is_root()
+            && let Some(tx) = initialization_tx
+            && let Some(value) = preloaded_user_env_vars
+                .as_ref()
+                .context("root environment not preloaded")?
+                .get(tx, &name)?
+        {
+            return Ok(Some(value));
         }
         Ok(env_vars.get(&name).cloned())
     }

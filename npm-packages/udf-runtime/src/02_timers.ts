@@ -2,7 +2,7 @@
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html
 
 import { throwNotImplementedMethodError } from "./helpers";
-import { performAsyncOp } from "./syscall";
+import { performAsyncOp, performOp } from "./syscall";
 
 // Maps each active timer's id to the task that runs it. The pending sleep
 // captures only the id, so clearing a timer releases its handler (and the
@@ -28,11 +28,12 @@ const setInterval = (
 };
 
 const clearTimeout = (id: number) => {
-  ACTIVE_TIMERS.delete(id);
+  if (ACTIVE_TIMERS.delete(id)) {
+    // Drop the request-owned resolver as well as the callback's JS registration.
+    performOp("cancelTimer", id);
+  }
 };
-const clearInterval = (id: number) => {
-  ACTIVE_TIMERS.delete(id);
-};
+const clearInterval = clearTimeout;
 
 const timerInitialization = (
   name: string,
@@ -76,7 +77,7 @@ const runAfterTimeout = (
   // The spec requires timers to fire in order of their deadlines, with ties
   // broken by start order. The backend resolves sleeps in that order (see
   // `TaskOrder` in crates/isolate).
-  void performAsyncOp("sleep", name, timeoutMs).then(() => {
+  void performAsyncOp("sleep", name, timeoutMs, timerKey).then(() => {
     ACTIVE_TIMERS.get(timerKey)?.();
   });
 };

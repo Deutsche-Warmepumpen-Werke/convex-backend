@@ -457,6 +457,7 @@ pub mod integrations;
 pub mod log_visibility;
 mod metrics;
 pub mod redaction;
+mod runtime_diagnostics;
 pub mod scheduled_jobs;
 mod schema_worker;
 pub mod snapshot_import;
