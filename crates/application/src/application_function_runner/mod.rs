@@ -28,6 +28,10 @@ use common::{
         PublicFunctionPath,
         ResolvedComponentFunctionPath,
     },
+    dependency_overflow::{
+        DependencyOverflowGate,
+        DependencyOverflowPermit,
+    },
     errors::JsError,
     execution_context::{
         ExecutionContext,
@@ -251,14 +255,8 @@ use crate::{
     QueryReturn,
 };
 
-mod dependency_overflow;
 mod http_routing;
 mod metrics;
-
-use self::dependency_overflow::{
-    DependencyOverflowGate,
-    DependencyOverflowPermit,
-};
 
 static BUILD_DEPS_UPLOAD_URL_TTL: LazyLock<Duration> = LazyLock::new(|| {
     build_deps_upload_url_ttl(*NODE_ACTION_USER_TIMEOUT, *AWS_LAMBDA_TIMEOUT_BUFFER)
