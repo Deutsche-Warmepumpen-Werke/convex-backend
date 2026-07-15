@@ -84,6 +84,10 @@ impl SyncedQueries {
         Ok(())
     }
 
+    pub fn get(&self, query_id: &QueryId) -> Option<&SyncedQuery> {
+        self.by_id.get(query_id)
+    }
+
     pub fn get_mut(&mut self, query_id: &QueryId) -> Option<&mut SyncedQuery> {
         self.by_id.get_mut(query_id)
     }
@@ -110,10 +114,15 @@ impl SyncedQueries {
         self.by_id.is_empty()
     }
 
+    pub fn has_equivalent_identity(&self, identity: &Identity) -> bool {
+        self.identity
+            .as_ref()
+            .is_some_and(|previous| equivalent_identities(previous, identity))
+    }
+
     pub fn take_subscriptions(&mut self, identity: &Identity) -> SubscriptionsForIdentity {
-        let previous = self.identity.replace(identity.clone());
-        let equivalent_identity =
-            previous.is_some_and(|previous| equivalent_identities(&previous, identity));
+        let equivalent_identity = self.has_equivalent_identity(identity);
+        self.identity = Some(identity.clone());
         let mut subscriptions = BTreeMap::new();
         for (query_id, query) in self.by_id.iter_mut() {
             if let Some(subscription) = query.subscription.take() {

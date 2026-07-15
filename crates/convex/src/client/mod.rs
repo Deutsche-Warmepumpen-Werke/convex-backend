@@ -57,6 +57,8 @@ use crate::{
     FunctionResult,
 };
 
+#[cfg(test)]
+mod server_tests;
 pub mod subscription;
 mod worker;
 
