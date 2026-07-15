@@ -451,6 +451,7 @@ pub mod deployment_state;
 mod execute_query_timestamp;
 mod exports;
 pub mod function_log;
+mod function_usage_metrics;
 pub mod integration_runtime_jwt;
 pub mod integrations;
 pub mod log_visibility;
