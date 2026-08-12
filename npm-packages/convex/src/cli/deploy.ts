@@ -255,6 +255,7 @@ async function deployToNewPreviewDeployment(
     skipWorkosCheck?: boolean | undefined;
     skipLargeIndexesCheck: boolean;
     message: string | null;
+    forceNodeCutover?: boolean | undefined;
   },
 ) {
   const previewName = options.previewName ?? null;
@@ -365,6 +366,7 @@ async function deployToNewPreviewDeployment(
     warnOnSlowSchemaValidation: true,
     message: options.message,
     agentDocsPointer: "hint",
+    forceNodeCutover: !!options.forceNodeCutover,
   };
   showSpinner(`Deploying to ${previewUrl}...`);
   await runPush(ctx, pushOptions);
@@ -412,6 +414,7 @@ async function deployToExistingDeployment(
     allowDeletingLargeIndexes: boolean;
     allowUnstagingSchema: boolean;
     message: string | null;
+    forceNodeCutover?: boolean | undefined;
   },
 ) {
   const deploymentToActOn = await loadSelectedDeploymentCredentials(

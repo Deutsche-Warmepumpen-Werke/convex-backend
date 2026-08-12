@@ -164,6 +164,7 @@ impl<'a, RT: Runtime> ModuleModel<'a, RT> {
                 module.source_map,
                 analyze_result,
                 module.environment,
+                module.node_pool,
             )
             .await?;
         }
@@ -243,13 +244,17 @@ impl<'a, RT: Runtime> ModuleModel<'a, RT> {
                 .get_mut(&packages[&metadata.environment].id())
                 .and_then(|package| package.remove(&path))
                 .context("Module source does not exist")?;
-            let module_config = ModuleConfig {
-                path: path.clone().into(),
-                source: source.source,
-                source_map: source.source_map,
-                environment: metadata.environment,
-            };
-            if modules.insert(path.clone(), module_config).is_some() {
+            // Keep archive routing authoritative for unchanged-module
+            // validation. Reconstructing it from metadata masks mismatches.
+            anyhow::ensure!(
+                source.environment == metadata.environment
+                    && source.node_pool == metadata.node_pool,
+                ErrorMetadata::conflict(
+                    "ExistingSourcePackageRoutingConflict",
+                    "Existing source package module routing does not match its metadata."
+                )
+            );
+            if modules.insert(path.clone(), source).is_some() {
                 panic!("Duplicate application module at {path:?}");
             }
         }
@@ -300,6 +305,7 @@ impl<'a, RT: Runtime> ModuleModel<'a, RT> {
         source_map: Option<SourceMap>,
         analyze_result: Option<AnalyzedModule>,
         environment: ModuleEnvironment,
+        node_pool: Option<crate::config::types::NodeExecutorPoolName>,
     ) -> anyhow::Result<()> {
         if !(self.tx.identity().is_admin() || self.tx.identity().is_system()) {
             anyhow::bail!(unauthorized_error("put_module"));
@@ -318,6 +324,7 @@ impl<'a, RT: Runtime> ModuleModel<'a, RT> {
             source_package_id,
             analyze_result,
             environment,
+            node_pool,
             sha256,
         )
         .await?;
@@ -331,12 +338,14 @@ impl<'a, RT: Runtime> ModuleModel<'a, RT> {
         source_package_id: SourcePackageId,
         analyze_result: Option<AnalyzedModule>,
         environment: ModuleEnvironment,
+        node_pool: Option<crate::config::types::NodeExecutorPoolName>,
         sha256: Sha256Digest,
     ) -> anyhow::Result<ResolvedDocumentId> {
         let new_metadata = ModuleMetadata {
             path: path.module_path,
             source_package_id,
             environment,
+            node_pool,
             analyze_result: analyze_result.clone(),
             sha256,
         };

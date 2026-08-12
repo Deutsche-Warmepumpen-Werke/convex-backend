@@ -9,7 +9,10 @@ use std::{
         Arc,
         LazyLock,
     },
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use anyhow::Context;
@@ -32,6 +35,7 @@ use common::{
         DependencyOverflowGate,
         DependencyOverflowPermit,
     },
+    document::ParsedDocument,
     errors::JsError,
     execution_context::{
         ExecutionContext,
@@ -53,7 +57,9 @@ use common::{
         DEFAULT_APPLICATION_MAX_FUNCTION_CONCURRENCY,
         ISOLATE_DEPENDENCY_WORKER_RESERVE,
         ISOLATE_MAX_USER_HEAP_SIZE,
+        LOCAL_NODE_EXECUTOR_POOL_POLICIES,
         NODE_ACTION_USER_TIMEOUT,
+        NODE_ANALYZE_MAX_RETRIES,
         UDF_EXECUTOR_OCC_INITIAL_BACKOFF,
         UDF_EXECUTOR_OCC_MAX_BACKOFF,
         UDF_EXECUTOR_OCC_MAX_RETRIES,
@@ -163,16 +169,22 @@ use model::{
         SessionRequestModel,
     },
     source_packages::{
-        types::SourcePackage,
+        types::{
+            NodeExecutorPoolTopology,
+            SourcePackage,
+        },
         SourcePackageModel,
     },
     udf_config::types::UdfConfig,
 };
 use node_executor::{
+    action_tree::NodeEnvironmentAdmission,
     AnalyzeRequest,
     BuildDepsRequest,
     ExecuteRequest,
     NodeActions,
+    NodeAnalyzeAttemptOutcome,
+    NodeSystemOperationKind,
 };
 use roles::RequireDeploymentOp;
 use serde_json::Value as JsonValue;
@@ -269,11 +281,25 @@ use crate::{
     QueryReturn,
 };
 
+// A cold local application child can spend nearly one minute passing its
+// version and startup health checks before resident preparation uses these
+// URLs. Leave another minute for package acquisition instead of letting
+// startup consume all of the authority for the first request.
+const NODE_EXECUTE_PACKAGE_URL_VALIDITY: Duration = Duration::from_secs(120);
+// System admission precedes signing, but a first request can still spend nearly
+// one minute starting the dedicated local child. Keep that bounded startup out
+// of the authority available to analysis and dependency-upload work itself.
+const NODE_ANALYZE_PACKAGE_URL_VALIDITY: Duration = Duration::from_secs(120);
+const NODE_ANALYZE_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const NODE_ANALYZE_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
 mod http_routing;
 mod metrics;
 
 static BUILD_DEPS_UPLOAD_URL_TTL: LazyLock<Duration> = LazyLock::new(|| {
+    // A cold local child may take 60s to start before the request deadline.
     build_deps_upload_url_ttl(*NODE_ACTION_USER_TIMEOUT, *AWS_LAMBDA_TIMEOUT_BUFFER)
+        .max(*NODE_ACTION_USER_TIMEOUT + Duration::from_secs(65))
 });
 
 /// Upload happens at the end of the Lambda run, so the URL must outlive it.
@@ -2084,75 +2110,159 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
         mut function_execution_start: Option<FunctionExecutionStartGate>,
         scheduler_dependency: SchedulerDependencyClass,
     ) -> anyhow::Result<ActionCompletion> {
+        enum ActionRuntime {
+            Node {
+                source_package: Arc<ParsedDocument<SourcePackage>>,
+                environment_variables: BTreeMap<EnvVarName, EnvVarValue>,
+                topology_version: Timestamp,
+            },
+            Isolate,
+            Invalid,
+        }
         if path.is_system() && !(identity.is_admin() || identity.is_system()) {
             anyhow::bail!(unauthorized_error("action"));
         }
         let unix_timestamp = self.runtime.unix_timestamp();
         let start = self.runtime.monotonic_now();
-        let mut tx = self
-            .database
-            .begin_with_usage(identity.clone(), usage_tracking)
-            .await?;
-        let validate_result = ValidatedPathAndArgs::new_with_returns_validator(
-            caller.allowed_visibility(),
-            &mut tx,
-            path.clone(),
-            arguments.clone(),
-            UdfType::Action,
-            PendingArgsPolicy::Reject,
-        )
-        .await?;
-
-        // Fetch the returns_validator now to be used at a later ts.
-        let (path_and_args, returns_validator) = match validate_result {
-            // We don't need to store visibility_info for non-queries.
-            Ok((path_and_args, returns_validator, _visibility_info)) => {
-                (path_and_args, returns_validator)
-            },
-            Err(js_error) => {
-                if let Some(start_gate) = function_execution_start.take() {
-                    start_gate.wait().await?;
-                }
-                return Ok(ActionCompletion {
-                    outcome: ValidatedActionOutcome::from_error(
-                        js_error,
-                        path.debug_into_component_path(),
-                        arguments,
-                        identity.into(),
-                        self.runtime.clone(),
-                        None,
-                    ),
-                    environment: ModuleEnvironment::Invalid,
-                    memory_in_mb: 0,
-                    execution_time: Duration::from_secs(0),
-                    context,
-                    unix_timestamp,
-                    caller,
-                    log_lines: vec![].into(),
+        let gate = self.node_actions.action_tree_admission();
+        let mut tree = None;
+        let (mut tx, path_and_args, returns_validator, module, runtime) = loop {
+            if tree.is_none() {
+                tree = gate.and_then(|gate| {
+                    gate.try_enter(context.execution_id, caller.parent_execution_id())
                 });
-            },
+            }
+            let mut tx = self
+                .database
+                .begin_with_usage(identity.clone(), usage_tracking.clone())
+                .await?;
+            let validate_result = ValidatedPathAndArgs::new_with_returns_validator(
+                caller.allowed_visibility(),
+                &mut tx,
+                path.clone(),
+                arguments.clone(),
+                UdfType::Action,
+                PendingArgsPolicy::Reject,
+            )
+            .await?;
+
+            let resolved = match validate_result {
+                Ok((path_and_args, returns_validator, _)) => {
+                    let module = ModuleModel::new(&mut tx)
+                        .get_metadata_for_function_by_id(path_and_args.path())
+                        .await?
+                        .context("Missing a valid module")?;
+                    Ok((path_and_args, returns_validator, module))
+                },
+                Err(js_error) => Err(js_error),
+            };
+            // An invalid path or argument list can become valid in the incoming
+            // source too. Only a successfully resolved isolate can skip the wait.
+            let independent_of_node = resolved
+                .as_ref()
+                .is_ok_and(|(_, _, module)| module.environment == ModuleEnvironment::Isolate);
+            if let Some(gate) = gate
+                && tree.is_none()
+                && !independent_of_node
+            {
+                drop(resolved);
+                drop(tx);
+                tree = Some(gate.enter(context.execution_id).await);
+                continue;
+            }
+            let (path_and_args, returns_validator, module) = match resolved {
+                Ok(resolved) => resolved,
+                Err(js_error) => {
+                    // No worker or action descendants depend on this failed call.
+                    // Release admission and its snapshot before the durable claim.
+                    drop(tree);
+                    drop(tx);
+                    if let Some(start_gate) = function_execution_start.take() {
+                        start_gate.wait().await?;
+                    }
+                    return Ok(ActionCompletion {
+                        outcome: ValidatedActionOutcome::from_error(
+                            js_error,
+                            path.debug_into_component_path(),
+                            arguments,
+                            identity.into(),
+                            self.runtime.clone(),
+                            None,
+                        ),
+                        environment: ModuleEnvironment::Invalid,
+                        memory_in_mb: 0,
+                        execution_time: Duration::from_secs(0),
+                        context,
+                        unix_timestamp,
+                        caller,
+                        log_lines: vec![].into(),
+                    });
+                },
+            };
+            let runtime = match module.environment {
+                ModuleEnvironment::Isolate => ActionRuntime::Isolate,
+                ModuleEnvironment::Invalid => ActionRuntime::Invalid,
+                ModuleEnvironment::Node => {
+                    let source_package =
+                        SourcePackageModel::new(&mut tx, path_and_args.path().component.into())
+                            .get_latest(ModuleEnvironment::Node)
+                            .await?
+                            .context("no source package?")?;
+                    let mut environment_variables =
+                        system_env_vars(&mut tx, self.default_system_env_vars.clone()).await?;
+                    environment_variables
+                        .extend(EnvironmentVariablesModel::new(&mut tx).get_all().await?);
+                    let mut topology_version = *tx.begin_timestamp();
+                    if let Some(gate) = gate
+                        && !source_package.node_executor_pool_topology.is_empty()
+                    {
+                        let lease = tree
+                            .as_ref()
+                            .expect("resolved Node action has source admission");
+                        match lease.select_environment(environment_variables, topology_version) {
+                            NodeEnvironmentAdmission::Ready { variables, version } => {
+                                environment_variables = variables;
+                                topology_version = version;
+                            },
+                            NodeEnvironmentAdmission::Changed(retired) => {
+                                // A new environment must not start a cross-pool replacement
+                                // until old trees finish. Wait before publishing this snapshot,
+                                // taking execution capacity, or claiming a scheduled action.
+                                drop(tx);
+                                drop(tree.take());
+                                gate.refresh_environment(retired).await;
+                                continue;
+                            },
+                        };
+                    }
+                    ActionRuntime::Node {
+                        source_package,
+                        environment_variables,
+                        topology_version,
+                    }
+                },
+            };
+            break (tx, path_and_args, returns_validator, module, runtime);
         };
-
+        if module.environment != ModuleEnvironment::Node
+            && !tree.as_ref().is_some_and(|tree| tree.inherited())
+        {
+            // Independent isolate actions do not keep Node pools alive. An isolate called
+            // by a Node action must still pass its ancestor's admission to its own
+            // children.
+            drop(tree.take());
+        }
         let component = path_and_args.path().component;
-
-        // We should use table mappings from the same transaction as the output
-        // validator was retrieved.
         let table_mapping = tx.table_mapping().namespace(component.into());
         let virtual_system_mapping = tx.virtual_system_mapping().clone();
         let udf_server_version = path_and_args.npm_version().clone();
-        // We should not be missing the module given we validated the path above
-        // which requires the module to exist.
         let path = path_and_args.path().clone();
-        let module = ModuleModel::new(&mut tx)
-            .get_metadata_for_function_by_id(&path)
-            .await?
-            .context("Missing a valid module")?;
         let (log_line_sender, log_line_receiver) = mpsc::unbounded_channel();
 
         let inert_identity = tx.inert_identity();
         let timer = function_total_timer(module.environment, UdfType::Action);
-        let completion_result = match module.environment {
-            ModuleEnvironment::Isolate => {
+        let completion_result = match runtime {
+            ActionRuntime::Isolate => {
                 let outcome_future = self
                     .isolate_functions
                     .execute_action(
@@ -2206,11 +2316,22 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                     log_lines,
                 })
             },
-            ModuleEnvironment::Node => {
-                let source_package = SourcePackageModel::new(&mut tx, path.component.into())
-                    .get_latest(ModuleEnvironment::Node)
-                    .await?
-                    .context("no source package?")?;
+            ActionRuntime::Node {
+                source_package,
+                environment_variables,
+                topology_version,
+            } => {
+                // Deployment publication is an eager fast path. Reconcile from the
+                // same repeatable snapshot used to build the request as well, so a
+                // committed topology remains executable if its deployment caller is
+                // canceled after the database commit completes.
+                self.node_actions.reconcile_pool_topology(
+                    &source_package.node_executor_pool_topology,
+                    topology_version,
+                )?;
+                let user_identity = tx.user_identity();
+                let auth_header = token_to_authorization_header(tx.authentication_token())?;
+                let usage_tracker = tx.usage_tracker.clone();
                 let memory_mb: u32 = match source_package.node_default_memory_mb {
                     Some(memory_mb) => memory_mb,
                     None => (*AWS_STATIC_LAMBDA_MEMORY_LIMIT_MB).try_into()?,
@@ -2231,6 +2352,22 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                     }
                     Ok(source_maps)
                 };
+                let external_deps_package = if let Some(external_deps_package_id) =
+                    &source_package.external_deps_package_id
+                {
+                    Some(
+                        ExternalPackagesModel::new(&mut tx)
+                            .get(external_deps_package_id.clone())
+                            .await?
+                            .into_value(),
+                    )
+                } else {
+                    None
+                };
+                // Node execution does not use this database transaction after the request
+                // snapshot. End the read-only transaction before admission and generation
+                // waits.
+                tx.into_token()?;
                 // A nested Node action must be able to pass the same application
                 // gate whose permit is retained by its parent. This is independent
                 // from isolate ancestry: do not propagate it to the isolate scheduler.
@@ -2241,40 +2378,31 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                     .acquire_permit(&self.runtime, permit_timeout, is_node_action_dependency)
                     .await?;
 
-                let mut environment_variables =
-                    system_env_vars(&mut tx, self.default_system_env_vars.clone()).await?;
-                let user_environment_variables =
-                    EnvironmentVariablesModel::new(&mut tx).get_all().await?;
-                environment_variables.extend(user_environment_variables);
-
                 // Fetch source and external_deps presigned URI first
-                let source_uri_future = self
-                    .modules_storage
-                    .signed_url(source_package.storage_key.clone(), Duration::from_secs(60));
-                let (source_uri, external_deps_package) = if let Some(external_deps_package_id) =
-                    &source_package.external_deps_package_id
-                {
-                    let pkg = ExternalPackagesModel::new(&mut tx)
-                        .get(external_deps_package_id.clone())
-                        .await?
-                        .into_value();
-                    let external_uri_future = self
-                        .modules_storage
-                        .signed_url(pkg.storage_key.clone(), Duration::from_secs(60));
+                let download_url_expiration = Instant::now() + NODE_EXECUTE_PACKAGE_URL_VALIDITY;
+                let source_uri_future = self.modules_storage.signed_url(
+                    source_package.storage_key.clone(),
+                    NODE_EXECUTE_PACKAGE_URL_VALIDITY,
+                );
+                let (source_uri, external_deps_package) =
+                    if let Some(pkg) = external_deps_package.as_ref() {
+                        let external_uri_future = self
+                            .modules_storage
+                            .signed_url(pkg.storage_key.clone(), NODE_EXECUTE_PACKAGE_URL_VALIDITY);
 
-                    let (source_uri, external_deps_uri) =
-                        tokio::try_join!(source_uri_future, external_uri_future)?;
-                    (
-                        source_uri,
-                        Some(node_executor::Package {
-                            uri: external_deps_uri,
-                            key: pkg.storage_key,
-                            sha256: pkg.sha256,
-                        }),
-                    )
-                } else {
-                    (source_uri_future.await?, None)
-                };
+                        let (source_uri, external_deps_uri) =
+                            tokio::try_join!(source_uri_future, external_uri_future,)?;
+                        (
+                            source_uri,
+                            Some(node_executor::Package {
+                                uri: external_deps_uri,
+                                key: pkg.storage_key.clone(),
+                                sha256: pkg.sha256.clone(),
+                            }),
+                        )
+                    } else {
+                        (source_uri_future.await?, None)
+                    };
 
                 let udf_server_version = path_and_args.npm_version().clone();
                 let request = ExecuteRequest {
@@ -2286,11 +2414,15 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                             sha256: source_package.sha256.clone(),
                         },
                         external_deps: external_deps_package,
+                        download_url_expiration,
                     },
                     source_package_id: source_package.developer_id().into(),
                     memory_mb,
-                    user_identity: tx.user_identity(),
-                    auth_header: token_to_authorization_header(tx.authentication_token())?,
+                    node_executor_pool_topology: source_package.node_executor_pool_topology.clone(),
+                    topology_version,
+                    node_pool: module.node_pool.clone(),
+                    user_identity,
+                    auth_header,
                     environment_variables,
                     callback_token: self.key_broker.issue_action_token(path.component),
                     context: context.clone(),
@@ -2298,13 +2430,17 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                     encoded_parent_trace: EncodedSpan::from_parent().0,
                 };
 
-                if let Some(start_gate) = function_execution_start {
-                    start_gate.wait().await?;
-                }
-
+                // Keep the gate attached through Node routing. Waiting here
+                // would let the scheduler commit `InProgress` before the exact
+                // resident generation is fenced against deployment promotion.
                 let node_outcome_future = self
                     .node_actions
-                    .execute(request, log_line_sender, source_maps_callback)
+                    .execute(
+                        request,
+                        log_line_sender,
+                        function_execution_start,
+                        source_maps_callback,
+                    )
                     .boxed();
                 let (mut node_outcome_result, log_lines) = run_function_and_collect_log_lines(
                     node_outcome_future,
@@ -2338,7 +2474,7 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                     let outcome = ActionOutcome {
                         path: path.clone().for_logging(),
                         arguments: arguments.clone(),
-                        identity: tx.inert_identity(),
+                        identity: inert_identity.clone(),
                         unix_timestamp,
                         result: node_outcome.result.map(JsonPackedValue::pack),
                         syscall_trace: node_outcome.syscall_trace,
@@ -2350,7 +2486,7 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
 
                     // Track all node actions egress under a single "url". If users want better
                     // breakdowns, they have to use v8 actions.
-                    tx.usage_tracker
+                    usage_tracker
                         .track_fetch_egress("node_actions".to_string(), node_outcome.egress_bytes);
 
                     ActionCompletion {
@@ -2365,7 +2501,10 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                     }
                 })
             },
-            ModuleEnvironment::Invalid => {
+            ActionRuntime::Invalid => {
+                // No runtime worker consumes this transaction, and the durable
+                // claim must not run while its validation snapshot is retained.
+                drop(tx);
                 if let Some(start_gate) = function_execution_start {
                     start_gate.wait().await?;
                 }
@@ -2412,6 +2551,10 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
         &self,
         deps: Vec<NodeDependency>,
     ) -> anyhow::Result<Result<ExternalDepsPackage, JsError>> {
+        let reservation = self
+            .node_actions
+            .acquire_system_operation(NodeSystemOperationKind::BuildDeps)
+            .await?;
         let (object_key, upload_url) = self
             .modules_storage
             .presigned_upload_url(*BUILD_DEPS_UPLOAD_URL_TTL)
@@ -2420,11 +2563,12 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
             deps: deps.clone(),
             upload_url,
         };
-        let (digest, package_size) = match self.node_actions.build_deps(request).await? {
-            Ok(result) => result,
-            Err(js_error) => return Ok(Err(js_error)),
-        };
-        // `build_deps.ts` ignores the PUT status (e.g. an expired URL), so
+        let (digest, package_size) =
+            match self.node_actions.build_deps(request, reservation).await? {
+                Ok(result) => result,
+                Err(js_error) => return Ok(Err(js_error)),
+            };
+        // Verify the result even when the executor reported a successful PUT and
         // reject missing or truncated uploads before caching for later pushes.
         let attributes = self
             .modules_storage
@@ -2529,47 +2673,84 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                     source_maps.insert(path.clone(), source_map);
                 }
             }
-            // Fetch source and external_deps presigned URI first
-            let source_uri_future = self
-                .modules_storage
-                .signed_url(source_package.storage_key.clone(), Duration::from_secs(60));
-            let mut tx = self.database.begin_system().await?;
-            let (source_uri, external_deps_package) =
-                if let Some(external_deps_package_id) = source_package.external_deps_package_id {
-                    let pkg = ExternalPackagesModel::new(&mut tx)
-                        .get(external_deps_package_id)
-                        .await?
-                        .into_value();
+            // Read durable package metadata before admission. Signed authority
+            // is generated only after the actual Node system-operation slot is
+            // owned, and every transport retry reacquires and re-signs.
+            let external_deps_package =
+                if let Some(external_deps_package_id) = &source_package.external_deps_package_id {
+                    let mut tx = self.database.begin_system().await?;
+                    Some(
+                        ExternalPackagesModel::new(&mut tx)
+                            .get(external_deps_package_id.clone())
+                            .await?
+                            .into_value(),
+                    )
+                } else {
+                    None
+                };
+            let mut backoff = Backoff::new(NODE_ANALYZE_INITIAL_BACKOFF, NODE_ANALYZE_MAX_BACKOFF);
+            let mut retries = 0;
+            loop {
+                let reservation = self
+                    .node_actions
+                    .acquire_system_operation(NodeSystemOperationKind::Analyze)
+                    .await?;
+                let download_url_expiration = Instant::now() + NODE_ANALYZE_PACKAGE_URL_VALIDITY;
+                let source_uri_future = self.modules_storage.signed_url(
+                    source_package.storage_key.clone(),
+                    NODE_ANALYZE_PACKAGE_URL_VALIDITY,
+                );
+                let (source_uri, external_deps) = if let Some(pkg) = external_deps_package.as_ref()
+                {
                     let external_uri_future = self
                         .modules_storage
-                        .signed_url(pkg.storage_key.clone(), Duration::from_secs(60));
-
+                        .signed_url(pkg.storage_key.clone(), NODE_ANALYZE_PACKAGE_URL_VALIDITY);
                     let (source_uri, external_deps_uri) =
                         tokio::try_join!(source_uri_future, external_uri_future)?;
                     (
                         source_uri,
                         Some(node_executor::Package {
                             uri: external_deps_uri,
-                            key: pkg.storage_key,
-                            sha256: pkg.sha256,
+                            key: pkg.storage_key.clone(),
+                            sha256: pkg.sha256.clone(),
                         }),
                     )
                 } else {
                     (source_uri_future.await?, None)
                 };
-
-            let request = AnalyzeRequest {
-                source_package: node_executor::SourcePackage {
-                    bundled_source: node_executor::Package {
-                        uri: source_uri,
-                        key: source_package.storage_key,
-                        sha256: source_package.sha256,
+                let request = AnalyzeRequest {
+                    source_package: node_executor::SourcePackage {
+                        bundled_source: node_executor::Package {
+                            uri: source_uri,
+                            key: source_package.storage_key.clone(),
+                            sha256: source_package.sha256.clone(),
+                        },
+                        external_deps,
+                        download_url_expiration,
                     },
-                    external_deps: external_deps_package,
-                },
-                environment_variables,
-            };
-            self.node_actions.analyze(request, &source_maps).await
+                    environment_variables: environment_variables.clone(),
+                };
+                match self
+                    .node_actions
+                    .analyze(request, &source_maps, reservation)
+                    .await
+                {
+                    Ok(NodeAnalyzeAttemptOutcome::Completed(result)) => break Ok(result),
+                    Ok(NodeAnalyzeAttemptOutcome::InvocationFailed(error)) => {
+                        if retries >= *NODE_ANALYZE_MAX_RETRIES
+                            || error.is_deterministic_user_error()
+                        {
+                            break Err(error);
+                        }
+                        retries += 1;
+                        tracing::warn!(retry = retries, "Node analyze invocation failed; retrying");
+                        let duration = backoff.fail(&mut self.runtime.rng());
+                        self.runtime.wait(duration).await;
+                    },
+                    Ok(NodeAnalyzeAttemptOutcome::ResponseFailed(error)) => break Err(error),
+                    Err(error) => break Err(error),
+                }
+            }
         };
 
         let (isolate_result, node_result) = tokio::try_join!(isolate_future, node_future)?;
@@ -2683,6 +2864,123 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
 
     pub fn enable_actions(&self) -> anyhow::Result<()> {
         self.node_actions.enable()
+    }
+
+    pub fn validate_node_executor_pool_topology(
+        &self,
+        topology: &NodeExecutorPoolTopology,
+    ) -> anyhow::Result<()> {
+        self.node_actions.validate_pool_topology(topology)
+    }
+
+    pub async fn reserve_node_executor_pool_cutover(
+        &self,
+        topology: &NodeExecutorPoolTopology,
+        force: bool,
+    ) -> anyhow::Result<Option<node_executor::NodeExecutorCutoverReservation>> {
+        self.node_actions
+            .reserve_pool_cutover(topology, force)
+            .await
+    }
+
+    pub fn begin_node_executor_pool_cutover(
+        &self,
+        topology: &NodeExecutorPoolTopology,
+        version: Timestamp,
+        reservation: &mut Option<node_executor::NodeExecutorCutoverReservation>,
+    ) -> anyhow::Result<()> {
+        self.node_actions
+            .begin_pool_cutover(topology, version, reservation)
+    }
+
+    pub async fn complete_node_executor_pool_cutover(
+        &self,
+        target: node_executor::NodeExecutorCutoverTarget,
+        version: Timestamp,
+        reservation: Option<node_executor::NodeExecutorCutoverReservation>,
+    ) -> anyhow::Result<()> {
+        self.node_actions
+            .complete_pool_cutover(target, version, reservation)
+            .await
+    }
+
+    pub fn record_node_executor_pool_cutover_post_commit_failure(&self) {
+        self.node_actions.record_pool_cutover_post_commit_failure();
+    }
+
+    pub async fn node_executor_cutover_target(
+        &self,
+        expected_topology: &NodeExecutorPoolTopology,
+        version: Timestamp,
+    ) -> anyhow::Result<node_executor::NodeExecutorCutoverTarget> {
+        // Reconstruct the target at the deployment commit. Reading latest here
+        // could combine this cutover with a later deployment or environment edit.
+        let mut tx = self
+            .database
+            .begin_with_ts(Identity::system(), version, FunctionUsageTracker::new())
+            .await?;
+        let source_package = SourcePackageModel::new(&mut tx, TableNamespace::Global)
+            .get_latest_record()
+            .await?
+            .context("Committed deployment has no root source package")?;
+        anyhow::ensure!(
+            &source_package.node_executor_pool_topology == expected_topology,
+            "Committed Node executor topology changed before cutover"
+        );
+        let mut environment_variables =
+            system_env_vars(&mut tx, self.default_system_env_vars.clone()).await?;
+        environment_variables.extend(EnvironmentVariablesModel::new(&mut tx).get_all().await?);
+        let external_package = if let Some(external_id) = &source_package.external_deps_package_id {
+            Some(
+                ExternalPackagesModel::new(&mut tx)
+                    .get(external_id.clone())
+                    .await?
+                    .into_value(),
+            )
+        } else {
+            None
+        };
+        drop(tx);
+        let cutover_url_validity = self
+            .node_actions
+            .cutover_package_url_validity(expected_topology);
+        let download_url_expiration = Instant::now() + cutover_url_validity;
+        let source_uri_future = self
+            .modules_storage
+            .signed_url(source_package.storage_key.clone(), cutover_url_validity);
+        let external_uri_future = async {
+            match &external_package {
+                Some(package) => Ok(Some(
+                    self.modules_storage
+                        .signed_url(package.storage_key.clone(), cutover_url_validity)
+                        .await?,
+                )),
+                None => Ok(None),
+            }
+        };
+        let (source_uri, external_uri) = tokio::try_join!(source_uri_future, external_uri_future)?;
+        let external_deps =
+            external_package
+                .zip(external_uri)
+                .map(|(package, uri)| node_executor::Package {
+                    uri,
+                    key: package.storage_key,
+                    sha256: package.sha256,
+                });
+        Ok(node_executor::NodeExecutorCutoverTarget {
+            topology: expected_topology.clone(),
+            source_package: node_executor::SourcePackage {
+                bundled_source: node_executor::Package {
+                    uri: source_uri,
+                    key: source_package.storage_key.clone(),
+                    sha256: source_package.sha256.clone(),
+                },
+                external_deps,
+                download_url_expiration,
+            },
+            source_package_id: source_package.developer_id().into(),
+            environment_variables,
+        })
     }
 
     #[fastrace::trace]
