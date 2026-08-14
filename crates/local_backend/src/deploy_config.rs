@@ -25,7 +25,6 @@ use common::{
         ExtractRequestMetadata,
         HttpResponseError,
     },
-    types::ModuleEnvironment,
     version::Version,
 };
 use errors::{
@@ -261,7 +260,7 @@ pub async fn get_config_hashes(
     let config: JsonValue = config.to_internal_json();
 
     let latest_source_package = SourcePackageModel::new(&mut tx, TableNamespace::Global)
-        .get_latest(ModuleEnvironment::Node)
+        .get_node_execution_package()
         .await?;
     let node_version = latest_source_package
         .as_ref()

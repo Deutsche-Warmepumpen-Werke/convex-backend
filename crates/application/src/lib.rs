@@ -712,6 +712,7 @@ pub enum ExportRequest {
 
 #[derive(Clone)]
 pub struct Application<RT: Runtime> {
+    deployment_analysis: common::query_analysis_admission::DeploymentAnalysisAdmission,
     runtime: RT,
     database: Database<RT>,
     runner: Arc<ApplicationFunctionRunner<RT>>,
@@ -1100,6 +1101,8 @@ impl<RT: Runtime> Application<RT> {
         };
 
         Ok(Self {
+            deployment_analysis:
+                common::query_analysis_admission::DeploymentAnalysisAdmission::default(),
             runtime,
             database,
             runner,
@@ -2600,7 +2603,31 @@ impl<RT: Runtime> Application<RT> {
 
     #[fastrace::trace]
     pub async fn evaluate_schema(&self, schema: ModuleConfig) -> anyhow::Result<DatabaseSchema> {
-        self._evaluate_schema(schema).await.map_err(|e| {
+        use common::query_analysis_admission::{
+            DeploymentAnalysisKind,
+            DEPLOYMENT_ANALYSIS_JOB,
+        };
+        // Whole pushes already own this gate. Standalone schema preparation
+        // joins it without recursively acquiring the single active slot.
+        let result = if DEPLOYMENT_ANALYSIS_JOB.try_with(|_| ()).is_ok() {
+            self._evaluate_schema(schema).await
+        } else {
+            let bytes = schema
+                .source
+                .as_bytes()
+                .len()
+                .checked_add(schema.source_map.as_deref().map_or(0, str::len))
+                .and_then(|bytes| bytes.checked_mul(2))
+                .context("schema input size overflow")?;
+            let permit = self
+                .deployment_analysis
+                .acquire(DeploymentAnalysisKind::Preflight, bytes)
+                .await?;
+            DEPLOYMENT_ANALYSIS_JOB
+                .scope(permit, self._evaluate_schema(schema))
+                .await
+        };
+        result.map_err(|e| {
             e.wrap_error_message(|msg| format!("Hit an error while evaluating your schema:\n{msg}"))
         })
     }
@@ -2848,14 +2875,33 @@ impl<RT: Runtime> Application<RT> {
         Ok((auth_module.cloned(), analyze_result))
     }
 
-    async fn upload_packages(
+    async fn prepare_packages(
         &self,
         config: &ProjectConfig,
+        upload: bool,
     ) -> anyhow::Result<(
         Option<ExternalDepsPackageId>,
-        BTreeMap<ComponentDefinitionPath, PushSourcePackages>,
+        BTreeMap<ComponentDefinitionPath, Option<PushSourcePackages>>,
         Vec<ModuleConfig>,
     )> {
+        let upload = upload
+            || !config.node_dependencies.is_empty()
+            || config
+                .app_definition
+                .changed_runtime_modules
+                .iter()
+                .any(|module| module.environment == ModuleEnvironment::Node)
+            || config
+                .app_definition
+                .unchanged_runtime_module_hashes
+                .iter()
+                .any(|module| module.environment == ModuleEnvironment::Node)
+            || config.component_definitions.iter().any(|component| {
+                component
+                    .functions
+                    .iter()
+                    .any(|module| module.environment == ModuleEnvironment::Node)
+            });
         let upload_limit = Arc::new(Semaphore::new(*APPLICATION_MAX_CONCURRENT_UPLOADS));
 
         let mut app_functions: Vec<ModuleConfig> =
@@ -2912,6 +2958,18 @@ impl<RT: Runtime> Application<RT> {
                             "Existing module hash does not match."
                         ));
                     }
+                    // A metadata match authorizes reuse only when the archive
+                    // bytes, including the source map, still match that record.
+                    anyhow::ensure!(
+                        model::modules::hash_module_source(
+                            &module.source,
+                            module.source_map.as_ref(),
+                        ) == metadata.sha256,
+                        ErrorMetadata::conflict(
+                            "ExistingSourcePackageHashConflict",
+                            "Existing source package module content does not match its metadata."
+                        )
+                    );
                     if metadata.environment != unchanged_module.environment {
                         anyhow::bail!(ErrorMetadata::conflict(
                             "ExistingModuleEnvConflict",
@@ -2924,12 +2982,6 @@ impl<RT: Runtime> Application<RT> {
                             "Existing module Node pool does not match."
                         ));
                     }
-                    if module.node_pool != unchanged_module.node_pool {
-                        anyhow::bail!(ErrorMetadata::conflict(
-                            "ExistingSourcePackageNodePoolConflict",
-                            "Existing source package Node pool does not match."
-                        ));
-                    }
                     app_functions.push(module.clone());
                 }
             }
@@ -2938,40 +2990,82 @@ impl<RT: Runtime> Application<RT> {
                 .all_modules(&app_functions)
                 .cloned()
                 .collect();
-            // The root archive is the atomic deployment and pool cutover identity,
-            // including pushes that remove the last Node module.
-            let app_pkgs = PushSourcePackages::Combined(
-                self.upload_package(
-                    &app_modules,
-                    external_deps_id_and_pkg.clone(),
-                    config.node_version,
-                    config.node_default_memory_mb,
-                    SourcePackageEnvironment::Combined,
-                )
-                .await?,
-            );
+            // Cutover must identify one complete root archive even when
+            // the last Node module was removed.
+            let (app_pkg, size) = if upload {
+                let package = self
+                    .upload_package(
+                        &app_modules,
+                        external_deps_id_and_pkg.clone(),
+                        config.node_version,
+                        config.node_default_memory_mb,
+                        SourcePackageEnvironment::Combined,
+                    )
+                    .await?;
+                let size = package.package_size;
+                (Some(PushSourcePackages::Combined(package)), size)
+            } else {
+                (None, self.validate_preflight_package(&app_modules).await?)
+            };
             drop(permit);
-            Ok((external_deps_id_and_pkg, app_pkgs))
+            Ok((external_deps_id_and_pkg, app_pkg, size))
         };
 
         let mut component_pkg_futures = JoinSet::new();
         for component_def in &config.component_definitions {
             let app = self.clone();
             let definition_path = component_def.definition_path.clone();
-            let component_modules = component_def.modules().cloned().collect();
+            let component_modules: Vec<_> = component_def.modules().cloned().collect();
             let upload_limit = upload_limit.clone();
-            let node_default_memory_mb = config.node_default_memory_mb;
             let component_pkg_future = async move {
                 let permit = upload_limit.acquire().await?;
-                // Components share the deployment's Lambda, so their Node actions
-                // run and bill at the app's size.
-                let component_pkgs = app
-                    .upload_source_packages(component_modules, None, None, node_default_memory_mb)
-                    .await?;
+                let (component_pkg, size) = if upload {
+                    anyhow::ensure!(
+                        component_modules
+                            .iter()
+                            .all(|m| m.environment == ModuleEnvironment::Isolate
+                                && m.node_pool.is_none()),
+                        ErrorMetadata::bad_request(
+                            "InvalidComponentModuleEnvironment",
+                            "Components do not support Node modules"
+                        )
+                    );
+                    let package = app
+                        .upload_package(
+                            &component_modules,
+                            None,
+                            None,
+                            None,
+                            SourcePackageEnvironment::Isolate,
+                        )
+                        .await?;
+                    let size = package.package_size;
+                    (
+                        Some(PushSourcePackages::Split {
+                            isolate: package,
+                            node: None,
+                        }),
+                        size,
+                    )
+                } else {
+                    (
+                        None,
+                        app.validate_preflight_package(&component_modules).await?,
+                    )
+                };
                 drop(permit);
-                anyhow::Ok((definition_path, component_pkgs))
+                anyhow::Ok((definition_path, component_pkg, size))
             };
-            component_pkg_futures.spawn("upload_package", component_pkg_future);
+            // Dropping JoinSet requests cancellation but does not wait for a
+            // running task to drop its sources. Retain the whole-job lease in
+            // each task, including before its first poll.
+            let deployment_job =
+                common::query_analysis_admission::DEPLOYMENT_ANALYSIS_JOB.with(Clone::clone);
+            component_pkg_futures.spawn(
+                "upload_package",
+                common::query_analysis_admission::DEPLOYMENT_ANALYSIS_JOB
+                    .scope(deployment_job, component_pkg_future),
+            );
         }
         // `JoinSet::join_all` was added in tokio 1.40.0.
         let component_pkg_future = async {
@@ -2982,28 +3076,24 @@ impl<RT: Runtime> Application<RT> {
             anyhow::Ok(result)
         };
 
-        let ((external_deps, app_pkgs), component_pkgs) =
+        let ((external_deps, app_pkg, root_size), component_pkgs) =
             tokio::try_join!(root_future, component_pkg_future)?;
 
         let mut total_size = PackageSize::default();
         if let Some((_, ref pkg)) = external_deps {
             total_size += pkg.package_size;
         }
-        for pkg in app_pkgs.iter() {
-            total_size += pkg.package_size;
-        }
-        for (_, pkgs) in &component_pkgs {
-            for pkg in pkgs.iter() {
-                total_size += pkg.package_size;
-            }
+        total_size += root_size;
+        for (_, _, size) in &component_pkgs {
+            total_size += *size;
         }
         total_size.verify_size()?;
 
         let mut component_definition_packages = BTreeMap::new();
-        component_definition_packages.insert(ComponentDefinitionPath::root(), app_pkgs);
-        for (definition_path, pkgs) in component_pkgs {
+        component_definition_packages.insert(ComponentDefinitionPath::root(), app_pkg);
+        for (definition_path, component_pkg, _) in component_pkgs {
             anyhow::ensure!(component_definition_packages
-                .insert(definition_path, pkgs)
+                .insert(definition_path, component_pkg)
                 .is_none());
         }
 
@@ -3153,42 +3243,39 @@ impl<RT: Runtime> Application<RT> {
             .fully_qualified_key(&object_key))
     }
 
-    async fn upload_source_packages(
+    #[fastrace::trace]
+    fn validate_source_package_modules<'a>(
         &self,
-        modules: Vec<ModuleConfig>,
-        external_deps_id_and_pkg: Option<(ExternalDepsPackageId, ExternalDepsPackage)>,
-        node_version: Option<NodeVersion>,
-        node_default_memory_mb: Option<u32>,
-    ) -> anyhow::Result<PushSourcePackages> {
-        let (node_modules, isolate_modules): (Vec<_>, Vec<_>) = modules
-            .into_iter()
-            .partition(|m| m.environment == ModuleEnvironment::Node);
-        let upload_isolate = self.upload_package(
-            &isolate_modules,
-            None,
-            None,
-            None,
-            SourcePackageEnvironment::Isolate,
-        );
-        let upload_node = async {
-            if node_modules.is_empty() {
-                return Ok(None);
-            }
-            self.upload_package(
-                &node_modules,
-                external_deps_id_and_pkg,
-                node_version,
-                node_default_memory_mb,
-                SourcePackageEnvironment::Node,
+        modules: &'a [ModuleConfig],
+    ) -> anyhow::Result<(
+        BTreeMap<CanonicalizedModulePath, &'a ModuleConfig>,
+        model::source_packages::types::NodeExecutorPoolTopology,
+    )> {
+        let topology = node_executor_pool_topology(modules)?;
+        self.runner()
+            .validate_node_executor_pool_topology(&topology)?;
+        let package: BTreeMap<_, _> = modules
+            .iter()
+            .map(|module| (module.path.clone().canonicalize(), module))
+            .collect();
+        anyhow::ensure!(
+            modules.len() == package.len(),
+            ErrorMetadata::bad_request(
+                "CanonicalizationConflict",
+                "Multiple modules canonicalize to the same name."
             )
-            .await
-            .map(Some)
-        };
-        let (isolate, node) = tokio::try_join!(upload_isolate, upload_node)?;
-        Ok(PushSourcePackages::Split { isolate, node })
+        );
+        Ok((package, topology))
     }
 
-    #[fastrace::trace]
+    async fn validate_preflight_package(
+        &self,
+        modules: &[ModuleConfig],
+    ) -> anyhow::Result<PackageSize> {
+        let (package, _) = self.validate_source_package_modules(modules)?;
+        model::source_packages::upload_download::measure_package(package).await
+    }
+
     pub async fn upload_package(
         &self,
         modules: &Vec<ModuleConfig>,
@@ -3197,9 +3284,8 @@ impl<RT: Runtime> Application<RT> {
         node_default_memory_mb: Option<u32>,
         environment: SourcePackageEnvironment,
     ) -> anyhow::Result<SourcePackage> {
-        let node_executor_pool_topology = node_executor_pool_topology(modules)?;
-        self.runner()
-            .validate_node_executor_pool_topology(&node_executor_pool_topology)?;
+        let (package, node_executor_pool_topology) =
+            self.validate_source_package_modules(modules)?;
         // If there are any node actions, turn on the lambdas.
         if modules
             .iter()
@@ -3207,24 +3293,6 @@ impl<RT: Runtime> Application<RT> {
         {
             self.runner().enable_actions()?;
         }
-
-        tracing::info!(
-            "Uploading package with {} modules to Storage",
-            modules.len()
-        );
-
-        // Canonicalize the modules
-        let package: BTreeMap<_, _> = modules
-            .iter()
-            .map(|m| (m.path.clone().canonicalize(), m))
-            .collect();
-        anyhow::ensure!(
-            modules.len() == package.len(),
-            ErrorMetadata::bad_request(
-                "CanonicalizationConflict",
-                "Multiple modules canonicalize to the same name.",
-            )
-        );
 
         let (external_deps_package_id, external_deps_pkg) = match external_deps_id_and_pkg {
             Some((id, pkg)) => (Some(id), Some(pkg)),

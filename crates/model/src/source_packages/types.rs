@@ -330,14 +330,6 @@ impl<T> PushSourcePackages<T> {
         }
     }
 
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let (first, second) = match self {
-            Self::Combined(package) => (package, None),
-            Self::Split { isolate, node } => (isolate, node.as_mut()),
-        };
-        std::iter::once(first).chain(second)
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         let (first, second) = match self {
             Self::Combined(package) => (package, None),
@@ -381,7 +373,7 @@ impl std::fmt::Display for PackageSize {
     }
 }
 
-const MAX_UNZIPPED_PACKAGES_SIZE: usize = 230_000_000; // 230 MB - Lambda gives us 250 MB
+pub const MAX_UNZIPPED_PACKAGES_SIZE: usize = 230_000_000; // 230 MB - Lambda gives us 250 MB
 
 impl PackageSize {
     pub fn verify_size(&self) -> anyhow::Result<()> {

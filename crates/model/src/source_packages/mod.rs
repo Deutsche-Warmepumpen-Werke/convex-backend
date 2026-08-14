@@ -60,6 +60,12 @@ impl<'a, RT: Runtime> SourcePackageModel<'a, RT> {
 
     #[fastrace::trace]
     pub async fn put(&mut self, source_package: SourcePackage) -> anyhow::Result<SourcePackageId> {
+        // Latest-record reads are activation authority, including for empty
+        // packages. Serialize inserts and advance past the previous record:
+        // transaction start times can tie or differ from commit order.
+        if let Some(previous) = self.get_latest_record().await? {
+            self.tx.advance_creation_time(previous.creation_time())?;
+        }
         let document_id = SystemMetadataModel::new(self.tx, self.namespace)
             .insert(&SOURCE_PACKAGES_TABLE, source_package.try_into()?)
             .await?;
@@ -133,6 +139,22 @@ impl<'a, RT: Runtime> SourcePackageModel<'a, RT> {
         }
 
         Ok(latest_source_pkg)
+    }
+
+    /// Combined deployments can retain older module references even when
+    /// cutover activated a new archive. A split deployment from another
+    /// server has no single activation record and must select by environment.
+    pub async fn get_node_execution_package(
+        &mut self,
+    ) -> anyhow::Result<Option<Arc<ParsedDocument<SourcePackage>>>> {
+        let latest = self.get_latest_record().await?;
+        if latest
+            .as_ref()
+            .is_some_and(|package| package.environment != types::SourcePackageEnvironment::Combined)
+        {
+            return self.get_latest(ModuleEnvironment::Node).await;
+        }
+        Ok(latest)
     }
 
     /// Returns the newest committed package record, including an empty package

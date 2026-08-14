@@ -2205,9 +2205,9 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                 ModuleEnvironment::Node => {
                     let source_package =
                         SourcePackageModel::new(&mut tx, path_and_args.path().component.into())
-                            .get_latest(ModuleEnvironment::Node)
+                            .get_node_execution_package()
                             .await?
-                            .context("no source package?")?;
+                            .context("Missing source package for Node action")?;
                     let mut environment_variables =
                         system_env_vars(&mut tx, self.default_system_env_vars.clone()).await?;
                     environment_variables
@@ -2753,7 +2753,20 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
             }
         };
 
-        let (isolate_result, node_result) = tokio::try_join!(isolate_future, node_future)?;
+        tokio::pin!(isolate_future, node_future);
+        // A developer error is terminal too. Dropping isolate analysis signals
+        // execution-fenced cancellation; the Node owner retains admission until
+        // its existing terminal cleanup completes, including after detachment.
+        let (isolate_result, node_result) = tokio::select! {
+            isolate = &mut isolate_future => match isolate? {
+                Err(error) => return Ok(Err(error)),
+                Ok(isolate) => (Ok(isolate), node_future.await?),
+            },
+            node = &mut node_future => match node? {
+                Err(error) => return Ok(Err(error)),
+                Ok(node) => (isolate_future.await?, Ok(node)),
+            },
+        };
         match isolate_result {
             Ok(modules) => result.extend(modules),
             Err(e) => return Ok(Err(e)),
