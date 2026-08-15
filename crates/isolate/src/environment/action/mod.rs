@@ -2113,6 +2113,9 @@ impl<RT: Runtime, S: ActionInnerProvider<RT>> JsEnvironment<RT> for ActionEnviro
     type AsyncResolver = v8::Global<v8::PromiseResolver>;
     type SyscallProvider = S;
 
+    const MODULE_REQUEST_KIND: crate::module_diagnostics::ModuleRequestKind =
+        crate::module_diagnostics::ModuleRequestKind::Runtime;
+
     fn syscall_provider(&mut self) -> &mut Self::SyscallProvider {
         &mut self.provider
     }

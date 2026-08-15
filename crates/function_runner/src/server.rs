@@ -37,6 +37,7 @@ use common::{
     },
     log_lines::LogLine,
     persistence::RetentionValidator,
+    query_analysis_admission::QueryAnalysisAdmission,
     query_journal::QueryJournal,
     runtime::{
         Runtime,
@@ -725,6 +726,7 @@ impl<RT: Runtime, S: StorageForDeployment<RT>> FunctionRunnerCore<RT, S> {
         modules: BTreeMap<CanonicalizedModulePath, ModuleConfig>,
         environment_variables: BTreeMap<EnvVarName, EnvVarValue>,
         deployment_name: String,
+        query_analysis_admission: Option<QueryAnalysisAdmission>,
     ) -> anyhow::Result<Result<BTreeMap<CanonicalizedModulePath, AnalyzedModule>, JsError>> {
         anyhow::ensure!(
             modules
@@ -734,7 +736,13 @@ impl<RT: Runtime, S: StorageForDeployment<RT>> FunctionRunnerCore<RT, S> {
         );
 
         self.isolate_client
-            .analyze(udf_config, modules, environment_variables, deployment_name)
+            .analyze(
+                udf_config,
+                modules,
+                environment_variables,
+                deployment_name,
+                query_analysis_admission,
+            )
             .await
     }
 
