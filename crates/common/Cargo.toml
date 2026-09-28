@@ -131,6 +131,7 @@ shape_inference = { workspace = true, features = ["testing"] }
 sync_types = { workspace = true, features = [
     "testing",
 ] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 value = { workspace = true, features = ["testing"] }
 

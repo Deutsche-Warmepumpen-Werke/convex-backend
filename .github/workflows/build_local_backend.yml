@@ -88,7 +88,12 @@ jobs:
           tool: cargo-nextest
 
       - name: Build rust tests
-        run: cargo nextest run --no-run --profile ci
+        # The QuickJS/Wizer prototype remains available through explicit
+        # package selection, but is not part of the backend's default test
+        # build. Keep the maintained Wasmtime regression fixture in CI.
+        run: >-
+          cargo nextest run --no-run --profile ci --workspace
+          --exclude wasm_runtime
 
       - name: Save pnpm store
         if:

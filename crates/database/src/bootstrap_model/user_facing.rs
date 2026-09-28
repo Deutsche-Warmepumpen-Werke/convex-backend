@@ -39,7 +39,10 @@ use crate::{
         log_virtual_table_get,
         log_virtual_table_query,
     },
-    query::IndexRangeResponse,
+    query::{
+        IndexRangeResponse,
+        QueryDocument,
+    },
     transaction::{
         IndexRangeRequest,
         MAX_PAGE_SIZE,
@@ -79,6 +82,17 @@ impl<'a, RT: Runtime> UserFacingModel<'a, RT> {
         id: DeveloperDocumentId,
         version: Option<Version>,
     ) -> anyhow::Result<Option<(DeveloperDocument, WriteTimestamp)>> {
+        Ok(self
+            .get_with_ts_document(id, version)
+            .await?
+            .map(|(document, timestamp)| (document.into_developer(), timestamp)))
+    }
+
+    pub async fn get_with_ts_document(
+        &mut self,
+        id: DeveloperDocumentId,
+        version: Option<Version>,
+    ) -> anyhow::Result<Option<(QueryDocument, WriteTimestamp)>> {
         if !self
             .tx
             .table_mapping()
@@ -100,13 +114,14 @@ impl<'a, RT: Runtime> UserFacingModel<'a, RT> {
             .is_some()
         {
             log_virtual_table_get();
-            VirtualTable::new(self.tx)
+            Ok(VirtualTable::new(self.tx)
                 .get(self.namespace, id, version)
-                .await
+                .await?
+                .map(|(document, timestamp)| (QueryDocument::Materialized(document), timestamp)))
         } else {
             let table_name = self.tx.table_mapping().tablet_name(id_.tablet_id)?;
-            let result = self.tx.get_inner(id_, table_name).await?;
-            Ok(result.map(|(doc, ts)| (doc.to_developer(), ts)))
+            let result = self.tx.get_inner_packed(id_, table_name).await?;
+            Ok(result.map(|(document, timestamp)| (QueryDocument::Packed(document), timestamp)))
         }
     }
 
@@ -283,9 +298,10 @@ fn start_index_range<RT: Runtime>(
 
     match request.stable_index_name {
         StableIndexName::Physical(tablet_index_name) => {
-            let index_name = tablet_index_name
+            let table_name = tx.table_metadata(*tablet_index_name.table())?.2.clone();
+            let Ok(index_name) = tablet_index_name
                 .clone()
-                .map_table(&tx.table_mapping().tablet_to_name())?;
+                .map_table(&|_| Ok::<_, !>(table_name.clone()));
             Ok(Err(RangeRequest {
                 index_name: tablet_index_name,
                 printable_index_name: index_name,

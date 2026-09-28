@@ -30,6 +30,7 @@ use common::{
     },
     document::{
         CreationTime,
+        PackedDocument,
         PendingDocument,
         PendingDocumentUpdate,
         ResolvedDocument,
@@ -72,6 +73,7 @@ use common::{
         id_v6::DeveloperDocumentId,
         ResolvedDocumentId,
         TableMapping,
+        TabletIdAndTableNumber,
     },
     virtual_system_mapping::VirtualSystemMapping,
 };
@@ -104,6 +106,7 @@ use value::{
         Sha256,
         Sha256Digest,
     },
+    values_to_bytes,
     PendingValue,
     TableNamespace,
     TableNumber,
@@ -117,6 +120,7 @@ use crate::{
         table::{
             NUM_RESERVED_LEGACY_TABLE_NUMBERS,
             NUM_RESERVED_SYSTEM_TABLE_NUMBERS,
+            TABLES_BY_NAME_INDEX,
         },
     },
     committer::table_dependency_sort_key,
@@ -171,6 +175,16 @@ use crate::{
 pub const DEFAULT_PAGE_SIZE: usize = 512;
 
 pub const MAX_PAGE_SIZE: usize = 1024;
+
+/// Allocation inputs captured before an invocation for a verifier or a retry
+/// whose failed attempt cannot commit. Equal snapshots alone do not give
+/// inserts equal IDs or times.
+pub struct TransactionDocumentCreationState {
+    timestamp: RepeatableTimestamp,
+    id_generator: TransactionIdGenerator,
+    next_creation_time: CreationTime,
+}
+
 pub struct Transaction<RT: Runtime> {
     pub(crate) identity: Identity,
     pub(crate) id_generator: TransactionIdGenerator,
@@ -189,6 +203,10 @@ pub struct Transaction<RT: Runtime> {
     pub(crate) limits: TransactionLimits,
 
     pub(crate) reads: TransactionReadSet,
+    // Reads made while executing the user handler. This is kept separately
+    // from the full transaction read set so query-shadow comparisons do not
+    // include engine initialization or authentication reads.
+    handler_read_set: Option<TransactionReadSet>,
     pub(crate) writes: NestedWrites<Writes>,
 
     pub(crate) index: NestedWrites<TransactionIndex>,
@@ -248,6 +266,7 @@ impl<RT: Runtime> Transaction<RT> {
         Self {
             identity,
             reads: TransactionReadSet::new(),
+            handler_read_set: None,
             writes: NestedWrites::new(Writes::new()),
             id_generator,
             next_creation_time: creation_time,
@@ -271,6 +290,54 @@ impl<RT: Runtime> Transaction<RT> {
     pub fn table_mapping(&mut self) -> &TableMapping {
         self.take_table_mapping_dep();
         self.metadata.table_mapping()
+    }
+
+    /// Resolve one active name, including a dependency on missing or replaced
+    /// mappings.
+    pub fn resolve_table_name(
+        &mut self,
+        namespace: TableNamespace,
+        name: &TableName,
+    ) -> anyhow::Result<Option<TabletIdAndTableNumber>> {
+        let tables = BootstrapTableIds::new(self.metadata.table_mapping()).tables_id;
+        let Ok(index) = TABLES_BY_NAME_INDEX
+            .name()
+            .map_table(&|_| Ok::<_, !>(tables.tablet_id));
+        if self.index.get_enabled(&mut self.reads, &index).is_some() {
+            // Include every row with this name, including hidden replacements and
+            // other namespaces. A point read on the current active row would miss
+            // activation of a replacement tablet without a change to that row.
+            let key = values_to_bytes(&[Some(name.to_string().try_into()?)]);
+            self.reads.record_indexed_derived(
+                index,
+                TABLES_BY_NAME_INDEX.fields.clone(),
+                Interval::prefix(key.into()),
+            );
+        } else {
+            // Bootstrap can resolve tables before installing _tables.by_name.
+            self.take_table_mapping_dep();
+        }
+        Ok(self
+            .metadata
+            .table_mapping()
+            .namespace(namespace)
+            .id_and_number_if_exists(name))
+    }
+
+    /// Read one tablet's metadata without depending on unrelated table
+    /// mappings.
+    pub fn table_metadata(
+        &mut self,
+        tablet: TabletId,
+    ) -> anyhow::Result<&(TableNamespace, TableNumber, TableName)> {
+        let id =
+            BootstrapTableIds::new(self.metadata.table_mapping()).table_resolved_doc_id(tablet);
+        self.reads.record_indexed_derived(
+            TabletIndexName::by_id(id.tablet_id),
+            IndexedFields::by_id(),
+            Interval::singleton(IndexKey::new(vec![], id.into()).to_bytes().into()),
+        );
+        self.metadata.table_mapping().get_table_metadata(tablet)
     }
 
     pub fn resolve_developer_id(
@@ -417,6 +484,32 @@ impl<RT: Runtime> Transaction<RT> {
         Ok(())
     }
 
+    pub fn document_creation_state(&self) -> TransactionDocumentCreationState {
+        TransactionDocumentCreationState {
+            timestamp: self.begin_timestamp(),
+            id_generator: self.id_generator.clone_for_replay(),
+            next_creation_time: self.next_creation_time,
+        }
+    }
+
+    /// Apply before handler execution, either to a non-committing verifier or
+    /// after disposing a failed, uncommitted attempt. Never replay an attempt
+    /// whose writes may have committed. Equal allocation inputs align cursor
+    /// boundaries produced when a handler queries documents it has just
+    /// inserted.
+    pub fn apply_document_creation_state(
+        &mut self,
+        state: &TransactionDocumentCreationState,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.begin_timestamp() == state.timestamp,
+            "document creation replay requires the same database snapshot"
+        );
+        self.id_generator = state.id_generator.clone_for_replay();
+        self.next_creation_time = state.next_creation_time;
+        Ok(())
+    }
+
     pub fn index_registry(&self) -> &indexing::index_registry::IndexRegistry {
         self.index.index_registry()
     }
@@ -480,6 +573,13 @@ impl<RT: Runtime> Transaction<RT> {
 
     pub fn into_reads_and_writes(self) -> (TransactionReadSet, NestedWrites<Writes>) {
         (self.reads, self.writes)
+    }
+
+    pub fn into_reads_writes_and_table_mapping(
+        self,
+    ) -> (TransactionReadSet, NestedWrites<Writes>, TableMapping) {
+        let table_mapping = self.metadata.table_mapping().clone();
+        (self.reads, self.writes, table_mapping)
     }
 
     pub fn biggest_document_writes(&self) -> Option<BiggestDocumentWrites> {
@@ -708,8 +808,8 @@ impl<RT: Runtime> Transaction<RT> {
         id: ResolvedDocumentId,
     ) -> anyhow::Result<Option<(ResolvedDocument, WriteTimestamp)>> {
         task::consume_budget().await;
-        let table_name = match self.table_mapping().tablet_name(id.tablet_id) {
-            Ok(t) => t,
+        let table_name = match self.table_metadata(id.tablet_id) {
+            Ok((_, _, name)) => name.clone(),
             Err(_) => return Ok(None),
         };
         if self.virtual_system_mapping().is_virtual_table(&table_name) {
@@ -981,8 +1081,7 @@ impl<RT: Runtime> Transaction<RT> {
         &mut self,
         id: TabletId,
     ) -> anyhow::Result<Option<ComponentPath>> {
-        let table_namespace = self.table_mapping().tablet_namespace(id)?;
-        let component_id = ComponentId::from(table_namespace);
+        let component_id = ComponentId::from(self.table_metadata(id)?.0);
         Ok(self
             .component_registry
             .get_component_path(component_id, &mut self.reads))
@@ -1177,6 +1276,19 @@ impl<RT: Runtime> Transaction<RT> {
         );
     }
 
+    /// Records a read segment collected while a user handler was active.
+    pub fn record_handler_read_set(&mut self, reads: TransactionReadSet) {
+        let Some(handler_read_set) = self.handler_read_set.as_mut() else {
+            self.handler_read_set = Some(reads);
+            return;
+        };
+        handler_read_set.merge_handler_segment(reads);
+    }
+
+    pub fn take_handler_read_set(&mut self) -> Option<TransactionReadSet> {
+        self.handler_read_set.take()
+    }
+
     pub fn has_pending_write(&self, tablet_id: TabletId) -> bool {
         self.index
             .pending_writes_for_by_id_index(tablet_id)
@@ -1192,6 +1304,17 @@ impl<RT: Runtime> Transaction<RT> {
         id: ResolvedDocumentId,
         table_name: TableName,
     ) -> anyhow::Result<Option<(ResolvedDocument, WriteTimestamp)>> {
+        Ok(self
+            .get_inner_packed(id, table_name)
+            .await?
+            .map(|(document, timestamp)| (document.unpack(), timestamp)))
+    }
+
+    pub(crate) async fn get_inner_packed(
+        &mut self,
+        id: ResolvedDocumentId,
+        table_name: TableName,
+    ) -> anyhow::Result<Option<(PackedDocument, WriteTimestamp)>> {
         let index_name = TabletIndexName::by_id(id.tablet_id);
         let printable_index_name = IndexName::by_id(table_name.clone());
         let index_key = IndexKey::new(vec![], id.into());
@@ -1243,7 +1366,7 @@ impl<RT: Runtime> Transaction<RT> {
                     &self.limits,
                 )?;
 
-                Some((doc.unpack(), timestamp))
+                Some((doc, timestamp))
             },
             None => None,
         };
@@ -1454,6 +1577,12 @@ impl<RT: Runtime> Transaction<RT> {
         SnoopedTransaction::new(self)
     }
 
+    /// Starts recording a handler's reads while retaining the read accounting
+    /// needed to enforce cumulative transaction limits.
+    pub fn snoop_handler_reads(self) -> SnoopedTransaction<RT> {
+        SnoopedTransaction::new_handler(self)
+    }
+
     pub fn finalize(self) -> anyhow::Result<FinalTransaction> {
         FinalTransaction::new(self)
     }
@@ -1462,7 +1591,7 @@ impl<RT: Runtime> Transaction<RT> {
     pub fn clone_for_snapshot_query(&self) -> Transaction<RT> {
         Transaction {
             identity: self.identity.clone(),
-            id_generator: self.id_generator.clone_for_snapshot_query(),
+            id_generator: self.id_generator.clone_for_replay(),
             next_creation_time: self.next_creation_time,
             scheduled_size: self.scheduled_size.clone(),
             file_storage_read_size: self.file_storage_read_size.clone(),
@@ -1471,6 +1600,7 @@ impl<RT: Runtime> Transaction<RT> {
             // Don't clone the read set because it is expensive and doesn't matter in a snapshot
             // query
             reads: TransactionReadSet::new(),
+            handler_read_set: None,
             // Reset the write set because the query should observe a snapshot of the database from
             // the start of the transaction
             writes: NestedWrites::new(Writes::new()),
@@ -1499,6 +1629,7 @@ impl<RT: Runtime> Transaction<RT> {
 #[derive(Deref, DerefMut)]
 pub struct SnoopedTransaction<RT: Runtime> {
     saved_read_set: TransactionReadSet,
+    handler_capture: bool,
     #[deref]
     #[deref_mut]
     tx: Transaction<RT>,
@@ -1508,12 +1639,30 @@ impl<RT: Runtime> SnoopedTransaction<RT> {
     fn new(mut tx: Transaction<RT>) -> Self {
         Self {
             saved_read_set: mem::replace(&mut tx.reads, TransactionReadSet::new()),
+            handler_capture: false,
+            tx,
+        }
+    }
+
+    fn new_handler(mut tx: Transaction<RT>) -> Self {
+        let saved_read_set = mem::replace(&mut tx.reads, TransactionReadSet::new());
+        tx.reads = saved_read_set.empty_with_accounting();
+        Self {
+            saved_read_set,
+            handler_capture: true,
             tx,
         }
     }
 
     pub fn finish_snoop(mut self) -> (Transaction<RT>, TransactionReadSet) {
-        let snooped_reads = mem::replace(&mut self.tx.reads, self.saved_read_set);
+        let snooped_reads = mem::replace(&mut self.tx.reads, TransactionReadSet::new());
+        let saved_read_set = mem::replace(&mut self.saved_read_set, TransactionReadSet::new());
+        if self.handler_capture {
+            let (handler_reads, full_reads) = snooped_reads.split_handler_capture(&saved_read_set);
+            self.tx.reads = full_reads;
+            return (self.tx, handler_reads);
+        }
+        self.tx.reads = saved_read_set;
         self.tx.apply_reads(snooped_reads.clone());
         (self.tx, snooped_reads)
     }

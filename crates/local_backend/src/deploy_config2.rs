@@ -1,5 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{
+        BTreeMap,
+        BTreeSet,
+    },
     time::Duration,
 };
 
@@ -11,15 +14,24 @@ use application::deploy_config::{
     FinishPushDiff,
     IndexChangePrediction,
     IndexPrediction,
+    NodeDependencyJson,
     SchemaStatusJson,
+    SerializedExternalDepsPackageSelection,
+    SourceKeyedRuntimeActivation,
+    SourceKeyedRuntimeExpectedPrior,
     StagedValidatorState,
     StartPushRequest,
     StartPushResponse,
     TablePrediction,
 };
 use axum::{
+    body::{
+        Body,
+        Bytes,
+    },
     debug_handler,
     extract::State,
+    http::header,
     response::IntoResponse,
 };
 use common::{
@@ -39,12 +51,17 @@ use common::{
         HttpResponseError,
     },
     schemas::TableValidationOutcome,
-    types::Timestamp,
+    types::{
+        NodeDependency,
+        Timestamp,
+    },
 };
 use errors::{
     ErrorMetadata,
     ErrorMetadataAnyhowExt,
 };
+use futures::TryStreamExt;
+use futures_async_stream::try_stream;
 use model::{
     components::{
         config::SerializedSchemaChange,
@@ -59,12 +76,16 @@ use model::{
         types::PushMessage,
     },
     environment_variables::types::EnvVarName,
-    external_packages::types::ExternalDepsPackageId,
+    external_packages::types::{
+        ExternalDepsPackageId,
+        ExternalDepsPackageSelection,
+    },
     modules::module_versions::SerializedAnalyzedModule,
     source_packages::types::{
         PushSourcePackages,
         SourcePackage,
         SourcePackageEnvironment,
+        SourcePackageRuntimeGeneration,
     },
 };
 use roles::RequireDeploymentOp;
@@ -83,7 +104,10 @@ use serde_with::{
     serde_as,
     DeserializeAs,
 };
+use storage::StorageGetStream;
 use value::{
+    base64,
+    sha256::Sha256Digest,
     ConvexObject,
     DeveloperDocumentId,
 };
@@ -127,6 +151,227 @@ fn parse_env_var_commit_timestamps(
             Ok((name.parse()?, ts))
         })
         .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PrepareExternalDepsRequest {
+    admin_key: String,
+    node_dependencies: Vec<NodeDependencyJson>,
+    // A frozen cross-target deployment imports its exact archive instead of
+    // asking the destination to resolve and rebuild the dependencies again.
+    #[serde(
+        default,
+        deserialize_with = "ImportedExternalDepsArchive::deserialize_present"
+    )]
+    archive: Option<ImportedExternalDepsArchive>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportedExternalDepsArchive {
+    sha256: String,
+    bytes: String,
+}
+
+impl ImportedExternalDepsArchive {
+    fn deserialize_present<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        Self::deserialize(deserializer).map(Some)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedExternalDepsPackage {
+    kind: &'static str,
+    id: String,
+    sha256: String,
+    storage_key: String,
+    size: usize,
+    dependencies: Vec<PreparedNodeDependency>,
+}
+
+#[derive(Serialize)]
+pub struct PreparedNodeDependency {
+    package: String,
+    version: String,
+}
+
+pub async fn prepare_external_deps(
+    State(st): State<LocalAppState>,
+    Json(req): Json<PrepareExternalDepsRequest>,
+) -> Result<impl IntoResponse, HttpResponseError> {
+    let identity = must_be_admin_from_key(
+        st.application.app_auth(),
+        st.instance_name.clone(),
+        req.admin_key,
+    )
+    .await?;
+    identity.require_operation(keybroker::DeploymentOp::Deploy)?;
+    let dependencies: Vec<NodeDependency> =
+        req.node_dependencies.into_iter().map(Into::into).collect();
+    if dependencies.is_empty()
+        || dependencies
+            .iter()
+            .map(|dependency| &dependency.package)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != dependencies.len()
+    {
+        return Err(anyhow::anyhow!(ErrorMetadata::bad_request(
+            "InvalidExternalModules",
+            "Dependency preparation requires nonempty dependencies with unique package names",
+        ))
+        .into());
+    }
+    let (id, package) = match req.archive {
+        None => {
+            st.application
+                .build_external_node_deps(dependencies.clone())
+                .await?
+        },
+        Some(archive) => {
+            let sha256 = const_hex::decode(&archive.sha256)
+                .ok()
+                .and_then(|bytes| Sha256Digest::try_from(bytes).ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(ErrorMetadata::bad_request(
+                        "InvalidExternalDepsPackage",
+                        "Imported dependency archive SHA-256 is invalid"
+                    ))
+                })?;
+            let bytes = base64::decode_urlsafe(&archive.bytes).map_err(|_| {
+                anyhow::anyhow!(ErrorMetadata::bad_request(
+                    "InvalidExternalDepsPackage",
+                    "Imported dependency archive encoding is invalid"
+                ))
+            })?;
+            tokio::time::timeout(
+                Duration::from_secs(300),
+                st.application.import_external_node_deps(
+                    dependencies.clone(),
+                    bytes.into(),
+                    sha256,
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("External dependency import timed out"))??
+        },
+    };
+    package.validate_dependencies(&dependencies)?;
+    package.package_size.verify_size()?;
+    let mut dependencies: Vec<_> = package
+        .deps
+        .into_iter()
+        .map(|dependency| PreparedNodeDependency {
+            package: dependency.package,
+            version: dependency.version,
+        })
+        .collect();
+    dependencies.sort_by(|left, right| {
+        (&left.package, &left.version).cmp(&(&right.package, &right.version))
+    });
+    Ok(Json(PreparedExternalDepsPackage {
+        kind: "convex-external-deps-package-v1",
+        id: id.into(),
+        sha256: package.sha256.as_hex(),
+        storage_key: package.storage_key.to_string(),
+        size: package.package_size.zipped_size_bytes,
+        dependencies,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DownloadExternalDepsRequest {
+    admin_key: String,
+    id: String,
+    sha256: String,
+}
+
+pub async fn download_external_deps(
+    State(st): State<LocalAppState>,
+    Json(req): Json<DownloadExternalDepsRequest>,
+) -> Result<impl IntoResponse, HttpResponseError> {
+    let identity = must_be_admin_from_key(
+        st.application.app_auth(),
+        st.instance_name.clone(),
+        req.admin_key,
+    )
+    .await?;
+    identity.require_operation(keybroker::DeploymentOp::Deploy)?;
+    let selection: ExternalDepsPackageSelection = SerializedExternalDepsPackageSelection {
+        id: req.id,
+        sha256: req.sha256,
+    }
+    .try_into()
+    .map_err(|_| {
+        anyhow::anyhow!(ErrorMetadata::bad_request(
+            "InvalidExternalDepsPackage",
+            "Invalid external dependency package selection",
+        ))
+    })?;
+    // One deadline covers storage lookup and body streaming, including retries.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let archive = tokio::time::timeout_at(
+        deadline,
+        st.application.download_external_node_deps(&selection),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("External dependency download timed out"))??;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zip".to_owned()),
+            (header::CONTENT_LENGTH, archive.content_length.to_string()),
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+        ],
+        Body::from_stream(external_deps_download_stream(archive, deadline)),
+    ))
+}
+
+#[try_stream(ok = Bytes, error = std::io::Error)]
+async fn external_deps_download_stream(
+    mut archive: StorageGetStream,
+    deadline: tokio::time::Instant,
+) {
+    let mut remaining = usize::try_from(archive.content_length)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "External dependency download timed out",
+            ))?;
+        }
+        let chunk = tokio::time::timeout_at(deadline, archive.stream.try_next())
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "External dependency download timed out",
+                )
+            })??;
+        let Some(chunk) = chunk else {
+            if remaining != 0 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "External dependency archive ended before its declared size",
+                ))?;
+            }
+            break;
+        };
+        // Storage streams may end successfully without yielding the requested range.
+        // Enforce the admitted byte count here, not only the response header.
+        remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "External dependency archive exceeds its declared size",
+            )
+        })?;
+        yield chunk;
+    }
 }
 
 impl TryFrom<StartPushResponse> for SerializedStartPushResponse {
@@ -550,9 +795,540 @@ pub struct FinishPushRequest {
     pub dry_run: bool,
     pub message: Option<String>,
     #[serde(default)]
+    pub source_keyed_runtime_activation: Option<SerializedSourceKeyedRuntimeActivation>,
+    #[serde(default)]
     pub native_resident: Option<model::source_packages::native::NativeResidentActivation>,
     #[serde(default)]
     pub force_node_cutover: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SerializedSourceKeyedRuntimeGeneration {
+    deployment_sha256: String,
+    generation_manifest_sha256: String,
+    generation_sha256: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SerializedSourceKeyedRuntimeExpectedPrior {
+    source_package_id: String,
+    source_package_sha256: String,
+    source_package_runtime_content_sha256: Option<String>,
+    runtime_generation: Option<SerializedSourceKeyedRuntimeGeneration>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SerializedSourceKeyedRuntimeActivation {
+    expected_prior: SerializedSourceKeyedRuntimeExpectedPrior,
+    target_generation: SerializedSourceKeyedRuntimeGeneration,
+}
+
+fn parse_source_keyed_runtime_sha256(
+    value: String,
+    field_name: &'static str,
+) -> anyhow::Result<Sha256Digest> {
+    anyhow::ensure!(
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
+        ErrorMetadata::bad_request(
+            "InvalidSourceKeyedRuntimeActivation",
+            format!("{field_name} must be a lowercase 64-character SHA-256 digest"),
+        )
+    );
+    let bytes = const_hex::decode(value).map_err(|_| {
+        anyhow::Error::new(ErrorMetadata::bad_request(
+            "InvalidSourceKeyedRuntimeActivation",
+            format!("{field_name} is not a valid SHA-256 digest"),
+        ))
+    })?;
+    let bytes: [u8; 32] = bytes.try_into().map_err(|_| {
+        anyhow::Error::new(ErrorMetadata::bad_request(
+            "InvalidSourceKeyedRuntimeActivation",
+            format!("{field_name} is not a valid SHA-256 digest"),
+        ))
+    })?;
+    Ok(Sha256Digest::from(bytes))
+}
+
+impl TryFrom<SerializedSourceKeyedRuntimeGeneration> for SourcePackageRuntimeGeneration {
+    type Error = anyhow::Error;
+
+    fn try_from(value: SerializedSourceKeyedRuntimeGeneration) -> anyhow::Result<Self> {
+        Ok(Self {
+            deployment_sha256: parse_source_keyed_runtime_sha256(
+                value.deployment_sha256,
+                "deploymentSha256",
+            )?,
+            generation_manifest_sha256: parse_source_keyed_runtime_sha256(
+                value.generation_manifest_sha256,
+                "generationManifestSha256",
+            )?,
+            generation_sha256: parse_source_keyed_runtime_sha256(
+                value.generation_sha256,
+                "generationSha256",
+            )?,
+        })
+    }
+}
+
+impl TryFrom<SerializedSourceKeyedRuntimeActivation> for SourceKeyedRuntimeActivation {
+    type Error = anyhow::Error;
+
+    fn try_from(value: SerializedSourceKeyedRuntimeActivation) -> anyhow::Result<Self> {
+        let expected_prior = value.expected_prior;
+        let source_package_id = DeveloperDocumentId::decode(&expected_prior.source_package_id)
+            .map_err(|_| {
+                anyhow::Error::new(ErrorMetadata::bad_request(
+                    "InvalidSourceKeyedRuntimeActivation",
+                    "sourcePackageId is invalid",
+                ))
+            })?;
+        Ok(Self {
+            expected_prior: SourceKeyedRuntimeExpectedPrior {
+                source_package_id,
+                source_package_sha256: parse_source_keyed_runtime_sha256(
+                    expected_prior.source_package_sha256,
+                    "sourcePackageSha256",
+                )?,
+                source_package_runtime_content_sha256: expected_prior
+                    .source_package_runtime_content_sha256
+                    .map(|sha256| {
+                        parse_source_keyed_runtime_sha256(
+                            sha256,
+                            "sourcePackageRuntimeContentSha256",
+                        )
+                    })
+                    .transpose()?,
+                runtime_generation: expected_prior
+                    .runtime_generation
+                    .map(TryInto::try_into)
+                    .transpose()?,
+            },
+            target_generation: value.target_generation.try_into()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod source_keyed_runtime_activation_tests {
+    use super::*;
+
+    fn prepared_response_json() -> JsonValue {
+        // Use the actual response DTO, including JSON-valued validator literals
+        // and configuration. Its serializer supplies all optional defaults.
+        let response: SerializedStartPushResponse = serde_json::from_value(serde_json::json!({
+            "environmentVariables": {}, "componentDefinitionPackages": {}, "appAuth": [],
+            "analysis": {"": {
+                "definition": {
+                    "path": "", "definitionType": {"type": "app"},
+                    "childComponents": [], "exports": {"type": "branch", "branch": []}
+                },
+                "schema": {"schemaValidation": true, "tables": [{
+                    "tableName": "items", "indexes": [],
+                    "documentType": {"type": "object", "value": {
+                        "revision": {"optional": false, "fieldType": {"type": "literal", "value": 1.0}}
+                    }}
+                }]},
+                "functions": {}, "udfConfig": {"nested": [{"b": 2.0, "a": true}]}
+            }},
+            "app": {
+                "definitionPath": "", "componentPath": "", "args": {}, "childComponents": {},
+                "httpRoutes": {"mounts": []}, "exports": {}
+            },
+            "schemaChange": {"allocatedComponentIds": {}, "schemaIds": {}},
+            "nodeExecutorCutoverProtocolVersion": 1
+        })).unwrap();
+        serde_json::to_value(response).unwrap()
+    }
+
+    #[test]
+    fn prepared_response_identity_survives_typed_javascript_echo() {
+        use crate::deployment_operations::normalized_digest;
+
+        let mut prepared = prepared_response_json();
+        // The status endpoint wraps this serialized result. JSON.parse followed
+        // by JSON.stringify spells these integral floats as integer tokens.
+        let status =
+            serde_json::to_vec(&serde_json::json!({"state": "completed", "result": prepared}))
+                .unwrap();
+        let mut echo = serde_json::from_slice::<JsonValue>(&status).unwrap()["result"].take();
+        let literal = "/analysis//schema/tables/0/documentType/value/revision/fieldType/value";
+        assert!(echo.pointer(literal).unwrap().is_f64());
+        *echo.pointer_mut(literal).unwrap() = serde_json::json!(1);
+        echo["analysis"][""]["udfConfig"]["nested"][0]["b"] = serde_json::json!(2);
+        echo.as_object_mut().unwrap().remove("externalDepsId");
+        echo["app"].as_object_mut().unwrap().remove("env");
+        echo["schemaChange"]
+            .as_object_mut()
+            .unwrap()
+            .remove("indexDiffs");
+        let req: FinishPushRequest = serde_json::from_value(serde_json::json!({
+            "adminKey": "test-only", "startPush": echo, "dryRun": false
+        }))
+        .unwrap();
+        let mut decoded = serde_json::to_value(req.start_push).unwrap();
+        assert!(decoded.pointer(literal).unwrap().is_u64());
+        assert_ne!(
+            serde_json::to_vec(&prepared).unwrap(),
+            serde_json::to_vec(&decoded).unwrap()
+        );
+        assert_eq!(
+            normalized_digest(&mut prepared).unwrap(),
+            normalized_digest(&mut decoded).unwrap()
+        );
+        *decoded.pointer_mut(literal).unwrap() = serde_json::json!(2);
+        assert_ne!(
+            normalized_digest(&mut prepared).unwrap(),
+            normalized_digest(&mut decoded).unwrap()
+        );
+    }
+
+    #[test]
+    fn prepared_schema_literal_preserves_signed_zero() {
+        use common::schemas::validator::LiteralValidator;
+
+        use crate::deployment_operations::normalized_digest;
+
+        let literal = LiteralValidator::Float64((-0.0).into());
+        let encoded = JsonValue::try_from(literal.clone()).unwrap();
+        // Exercise the schema encoder, not only ConvexValue's encoder: the
+        // literal's sign must survive before the operation digest is computed.
+        assert!(encoded.get("$float").is_some());
+        let mut prepared = prepared_response_json();
+        let path = "/analysis//schema/tables/0/documentType/value/revision/fieldType/value";
+        *prepared.pointer_mut(path).unwrap() = encoded;
+        let request = serde_json::to_vec(&serde_json::json!({
+            "adminKey": "test-only", "startPush": prepared, "dryRun": false
+        }))
+        .unwrap();
+        // JSON.parse/stringify leaves the encoded string payload unchanged.
+        let request: FinishPushRequest = serde_json::from_slice(&request).unwrap();
+        let mut decoded = serde_json::to_value(request.start_push).unwrap();
+        assert_eq!(
+            LiteralValidator::try_from(decoded.pointer(path).unwrap().clone()).unwrap(),
+            literal
+        );
+        assert_eq!(
+            normalized_digest(&mut prepared).unwrap(),
+            normalized_digest(&mut decoded).unwrap()
+        );
+        *decoded.pointer_mut(path).unwrap() = serde_json::json!(0);
+        assert_ne!(
+            normalized_digest(&mut prepared).unwrap(),
+            normalized_digest(&mut decoded).unwrap()
+        );
+        // Using the shared Convex encoder must not admit special literals that
+        // the schema contract already rejects.
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(JsonValue::try_from(LiteralValidator::Float64(value.into())).is_err());
+        }
+    }
+
+    #[test]
+    fn finish_replay_identity_binds_the_complete_typed_request() {
+        fn digest(request: JsonValue) -> Sha256Digest {
+            let request: FinishPushRequest = serde_json::from_value(request).unwrap();
+            crate::deployment_operations::normalized_digest(
+                &mut serde_json::to_value(request).unwrap(),
+            )
+            .unwrap()
+        }
+        let request = serde_json::json!({
+            "adminKey": "test-only", "operationId": "operation", "operationSessionId": "session",
+            "startPush": prepared_response_json(), "dryRun": false,
+            "sourceKeyedRuntimeActivation": activation_json(),
+            "nativeResident": {"expectedPrior": null, "target": null, "applicationContract": null}
+        });
+        let expected = digest(request.clone());
+        let mut equivalent = request.clone();
+        equivalent["adminKey"] = "replacement-credential".into();
+        equivalent["operationId"] = "another-operation".into();
+        equivalent["operationSessionId"] = "another-session".into();
+        equivalent["finishAttempt"] =
+            serde_json::json!(common::execution_context::ExecutionId::new());
+        equivalent["message"] = JsonValue::Null;
+        equivalent["forceNodeCutover"] = false.into();
+        assert_eq!(expected, digest(equivalent));
+        for (path, replacement) in [
+            ("/dryRun", serde_json::json!(true)),
+            (
+                "/sourceKeyedRuntimeActivation/expectedPrior/sourcePackageId",
+                serde_json::json!("different-source"),
+            ),
+            (
+                "/sourceKeyedRuntimeActivation/targetGeneration/generationSha256",
+                serde_json::json!("9".repeat(64)),
+            ),
+            (
+                "/nativeResident/applicationContract",
+                serde_json::json!("example-v1"),
+            ),
+            (
+                "/startPush/analysis//udfConfig/nested/0/b",
+                serde_json::json!(3),
+            ),
+        ] {
+            let mut changed = request.clone();
+            *changed.pointer_mut(path).unwrap() = replacement;
+            assert_ne!(expected, digest(changed));
+        }
+        for (field, replacement) in [
+            ("message", serde_json::json!("changed")),
+            ("forceNodeCutover", serde_json::json!(true)),
+        ] {
+            let mut changed = request.clone();
+            changed[field] = replacement;
+            assert_ne!(expected, digest(changed));
+        }
+        for field in ["dryRun", "forceNodeCutover"] {
+            let mut malformed = request.clone();
+            malformed[field] = JsonValue::Null;
+            assert!(serde_json::from_value::<FinishPushRequest>(malformed).is_err());
+        }
+        // Number spelling equivalence applies to JSON-valued fields; it does
+        // not bypass the integer contract of typed protocol fields.
+        let mut malformed = request;
+        malformed["startPush"]["nodeExecutorCutoverProtocolVersion"] = serde_json::json!(1.0);
+        assert!(serde_json::from_value::<FinishPushRequest>(malformed).is_err());
+    }
+
+    #[test]
+    fn external_deps_archive_import_is_explicit_and_ordinary_preparation_is_unchanged() {
+        let mut request = serde_json::json!({
+            "adminKey": "test-only",
+            "nodeDependencies": [{ "name": "example-package", "version": "1.0.0" }],
+        });
+        assert!(
+            serde_json::from_value::<PrepareExternalDepsRequest>(request.clone())
+                .unwrap()
+                .archive
+                .is_none()
+        );
+        request["archive"] = serde_json::json!({ "sha256": "a".repeat(64), "bytes": "ZXhhbXBsZQ" });
+        assert!(
+            serde_json::from_value::<PrepareExternalDepsRequest>(request.clone())
+                .unwrap()
+                .archive
+                .is_some()
+        );
+        request["archive"] = JsonValue::Null;
+        assert!(serde_json::from_value::<PrepareExternalDepsRequest>(request).is_err());
+    }
+
+    #[tokio::test]
+    async fn external_deps_download_stream_preserves_bytes_and_propagates_storage_errors() {
+        use futures::{
+            stream,
+            StreamExt,
+        };
+
+        for (content_length, chunks, expected_error) in [
+            (
+                3,
+                vec![Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"bc"))],
+                None,
+            ),
+            (
+                3,
+                vec![Err(std::io::Error::other("storage read failed"))],
+                Some(std::io::ErrorKind::Other),
+            ),
+            (
+                3,
+                vec![Ok(Bytes::from_static(b"ab"))],
+                Some(std::io::ErrorKind::UnexpectedEof),
+            ),
+            (
+                3,
+                vec![Ok(Bytes::from_static(b"abcd"))],
+                Some(std::io::ErrorKind::InvalidData),
+            ),
+        ] {
+            let archive = StorageGetStream {
+                content_length,
+                stream: stream::iter(chunks).boxed(),
+            };
+            let result = external_deps_download_stream(
+                archive,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .try_collect::<Vec<_>>()
+            .await;
+            match expected_error {
+                None => assert_eq!(result.unwrap().concat(), b"abc"),
+                Some(kind) => assert_eq!(result.unwrap_err().kind(), kind),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn external_deps_download_stream_times_out_and_drops_cancelled_reads() {
+        use futures::{
+            stream,
+            FutureExt,
+            StreamExt,
+        };
+
+        for (stream, timeout) in [
+            (stream::pending().boxed(), Duration::ZERO),
+            (
+                stream::iter([Ok(Bytes::from_static(b"abc"))]).boxed(),
+                Duration::ZERO,
+            ),
+            (stream::pending().boxed(), Duration::from_millis(1)),
+        ] {
+            let archive = StorageGetStream {
+                content_length: 3,
+                stream,
+            };
+            let error =
+                external_deps_download_stream(archive, tokio::time::Instant::now() + timeout)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        }
+
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        let archive = StorageGetStream {
+            content_length: 3,
+            stream: stream::once(async move {
+                let _sender = sender;
+                std::future::pending::<std::io::Result<Bytes>>().await
+            })
+            .boxed(),
+        };
+        let mut download = external_deps_download_stream(
+            archive,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .boxed();
+        assert!(download.try_next().now_or_never().is_none());
+        drop(download);
+        assert!(receiver.await.is_err());
+    }
+
+    #[test]
+    fn external_deps_selection_is_exact_and_ordinary_requests_may_omit_it() {
+        let mut request = serde_json::json!({
+            "adminKey": "test-only",
+            "functions": "convex/",
+            "appDefinition": {
+                "definition": null, "dependencies": [], "schema": null,
+                "changedModules": [], "unchangedModuleHashes": [], "udfServerVersion": "1.0.0",
+            },
+            "componentDefinitions": [],
+            "nodeDependencies": [{ "name": "example-package", "version": "1.0.0" }],
+            "nodeVersion": "24",
+        });
+        let ordinary: StartPushRequest = serde_json::from_value(request.clone()).unwrap();
+        assert!(ordinary
+            .into_project_config()
+            .unwrap()
+            .external_deps_package
+            .is_none());
+        request["externalDepsPackage"] = JsonValue::Null;
+        assert!(serde_json::from_value::<StartPushRequest>(request.clone()).is_err());
+        request["externalDepsPackage"] = serde_json::json!({
+            "id": DeveloperDocumentId::MIN.encode(), "sha256": "a".repeat(64),
+        });
+        let selected: StartPushRequest = serde_json::from_value(request.clone()).unwrap();
+        let selection = selected
+            .into_project_config()
+            .unwrap()
+            .external_deps_package
+            .unwrap();
+        assert_eq!(selection.sha256, Sha256Digest::from([0xaa; 32]));
+        assert_eq!(selection.id, DeveloperDocumentId::MIN.into());
+        for invalid in ["A".repeat(64), "g".repeat(64), "a".repeat(63)] {
+            request["externalDepsPackage"]["sha256"] = invalid.into();
+            let parsed: StartPushRequest = serde_json::from_value(request.clone()).unwrap();
+            assert!(parsed.into_project_config().is_err());
+        }
+        request["externalDepsPackage"]["storageKey"] = "unexpected".into();
+        assert!(serde_json::from_value::<StartPushRequest>(request).is_err());
+    }
+
+    fn activation_json() -> JsonValue {
+        serde_json::json!({
+            "expectedPrior": {
+                "sourcePackageId": DeveloperDocumentId::MIN.encode(),
+                "sourcePackageSha256": "4".repeat(64),
+                "sourcePackageRuntimeContentSha256": "5".repeat(64),
+                "runtimeGeneration": {
+                    "deploymentSha256": "1".repeat(64),
+                    "generationManifestSha256": "2".repeat(64),
+                    "generationSha256": "3".repeat(64),
+                },
+            },
+            "targetGeneration": {
+                "deploymentSha256": "6".repeat(64),
+                "generationManifestSha256": "7".repeat(64),
+                "generationSha256": "8".repeat(64),
+            },
+        })
+    }
+
+    #[test]
+    fn parses_exact_source_keyed_runtime_activation() {
+        let serialized: SerializedSourceKeyedRuntimeActivation =
+            serde_json::from_value(activation_json()).unwrap();
+        let activation = SourceKeyedRuntimeActivation::try_from(serialized).unwrap();
+
+        assert_eq!(
+            activation,
+            SourceKeyedRuntimeActivation {
+                expected_prior: SourceKeyedRuntimeExpectedPrior {
+                    source_package_id: DeveloperDocumentId::MIN,
+                    source_package_sha256: Sha256Digest::from([0x44; 32]),
+                    source_package_runtime_content_sha256: Some(Sha256Digest::from([0x55; 32])),
+                    runtime_generation: Some(SourcePackageRuntimeGeneration {
+                        deployment_sha256: Sha256Digest::from([0x11; 32]),
+                        generation_manifest_sha256: Sha256Digest::from([0x22; 32]),
+                        generation_sha256: Sha256Digest::from([0x33; 32]),
+                    }),
+                },
+                target_generation: SourcePackageRuntimeGeneration {
+                    deployment_sha256: Sha256Digest::from([0x66; 32]),
+                    generation_manifest_sha256: Sha256Digest::from([0x77; 32]),
+                    generation_sha256: Sha256Digest::from([0x88; 32]),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_non_lowercase_source_keyed_runtime_digests() {
+        for invalid_digest in ["A".repeat(64), "g".repeat(64), "1".repeat(63)] {
+            let mut value = activation_json();
+            value["targetGeneration"]["generationSha256"] = invalid_digest.into();
+            let serialized: SerializedSourceKeyedRuntimeActivation =
+                serde_json::from_value(value).unwrap();
+            let error = SourceKeyedRuntimeActivation::try_from(serialized)
+                .err()
+                .expect("invalid digest must be rejected");
+            assert!(error
+                .to_string()
+                .contains("must be a lowercase 64-character SHA-256 digest"));
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_source_keyed_runtime_activation_fields() {
+        for path in ["expectedPrior", "targetGeneration"] {
+            let mut value = activation_json();
+            value[path]["unexpected"] = true.into();
+            let error = serde_json::from_value::<SerializedSourceKeyedRuntimeActivation>(value)
+                .err()
+                .expect("unknown nested field must be rejected");
+            assert!(error.to_string().contains("unknown field `unexpected`"));
+        }
+    }
 }
 
 /// Internal version that returns the commit timestamp for use by conductor
@@ -625,6 +1401,10 @@ pub async fn finish_push_internal(
     }
     let start_push = StartPushResponse::try_from(req.start_push)?;
     let message = req.message.map(PushMessage::try_from).transpose()?;
+    let source_keyed_runtime_activation: Option<SourceKeyedRuntimeActivation> = req
+        .source_keyed_runtime_activation
+        .map(TryInto::try_into)
+        .transpose()?;
 
     // A dry run retains schema validation from start_push, but never activates
     // code. It still rejects conflicting receipts or missing preparation.
@@ -646,6 +1426,9 @@ pub async fn finish_push_internal(
             identity.clone(),
             operation.as_ref(),
             &start_push,
+            source_keyed_runtime_activation
+                .as_ref()
+                .map(|activation| &activation.expected_prior),
             req.native_resident.as_ref(),
             req.force_node_cutover,
         )
@@ -675,6 +1458,7 @@ pub async fn finish_push_internal(
                 request_context,
                 start_push,
                 message,
+                source_keyed_runtime_activation,
                 req.native_resident,
                 &st.native_resident,
                 req.force_node_cutover,

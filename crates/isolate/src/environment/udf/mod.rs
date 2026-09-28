@@ -33,6 +33,8 @@ use sync_types::{
     types::SerializedArgs,
     CanonicalizedModulePath,
 };
+#[cfg(feature = "static-hermes-wasmtime-gate")]
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::{
     select,
     sync::oneshot,
@@ -75,8 +77,28 @@ pub mod async_syscall;
 mod context_reuse_tests;
 
 mod astral_future;
+#[cfg(feature = "static-hermes-wasmtime-gate")]
+mod generated_wasm_memory;
+mod host_operation_error_cause;
+#[cfg(feature = "static-hermes-wasmtime-gate")]
+#[path = "static_hermes_wasmtime_gate/module_graph_registry.rs"]
+mod module_graph_registry;
 pub(crate) mod phase;
+#[cfg(feature = "static-hermes-wasmtime-gate")]
+pub(crate) mod static_hermes_wasmtime_gate;
 pub mod syscall;
+#[cfg(feature = "wasm-udf")]
+pub mod wasm;
+#[cfg(feature = "static-hermes-wasmtime-gate")]
+pub(crate) mod wasm_engine_config;
+#[cfg(feature = "static-hermes-wasmtime-gate")]
+mod wasm_snapshot_metadata;
+#[cfg(feature = "static-hermes-wasmtime-gate")]
+pub(crate) mod wasm_udf_abi;
+#[cfg(feature = "static-hermes-wasmtime-gate")]
+pub(crate) mod wasm_udf_manifest;
+#[cfg(feature = "static-hermes-wasmtime-gate")]
+pub(crate) mod wasm_udf_package;
 use std::{
     cmp::Ordering,
     collections::VecDeque,
@@ -151,6 +173,8 @@ use udf::{
         approaching_limit_warning,
         SystemWarning,
     },
+    HostOperationErrorV1,
+    HostOperationTrace,
     UdfOutcome,
 };
 use value::{
@@ -169,6 +193,7 @@ use value::{
 use self::{
     async_syscall::{
         AsyncSyscallBatch,
+        AsyncSyscallResult,
         PendingSyscall,
         QueryManager,
     },
@@ -248,10 +273,17 @@ pub struct DatabaseUdfSyscallProvider<RT: Runtime> {
     next_journal: QueryJournal,
 
     syscall_trace: SyscallTrace,
+    host_operation_trace: HostOperationTrace,
+    terminal_host_operation_error: Option<HostOperationErrorV1>,
+    handler_read_capture_started: bool,
 
     context: ExecutionContext,
 
     reactor_depth: usize,
+    /// Retains shadow admission through separately scheduled descendant V8
+    /// execution after the parent Wasm request is cancelled.
+    #[cfg(feature = "static-hermes-wasmtime-gate")]
+    shadow_work_guard: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 pub struct DatabaseUdfEnvironment<RT: Runtime, S = DatabaseUdfSyscallProvider<RT>> {
@@ -262,6 +294,58 @@ pub struct DatabaseUdfEnvironment<RT: Runtime, S = DatabaseUdfSyscallProvider<RT
 
 pub fn async_op_not_allowed_in_udf(request: &AsyncOpRequest) -> ErrorMetadata {
     not_allowed_in_udf(request.name_for_error(), &request.description_for_error())
+}
+
+fn append_audit_log_line(
+    audit_log_lines: &mut AuditLogLines,
+    audit_log_line: AuditLogLine,
+) -> anyhow::Result<()> {
+    let max_heap = *AUDIT_LOG_MAX_HEAP_SIZE_BYTES;
+    anyhow::ensure!(
+        audit_log_lines.heap_size() + audit_log_line.heap_size() <= max_heap,
+        ErrorMetadata::bad_request(
+            "AuditLogsExceedLimits",
+            "Audit logs exceed function execution limits",
+        )
+    );
+    audit_log_lines.push(audit_log_line);
+    Ok(())
+}
+
+fn append_log_line<RT: Runtime>(rt: &RT, log_lines: &mut LogLines, log_line: LogLine) {
+    let max_log_lines = *MAX_LOG_LINES_DATABASE_UDFS;
+    // Preparation and execution use the same database-UDF limit in both runtimes.
+    match log_lines.len().cmp(&(max_log_lines - 1)) {
+        Ordering::Less => log_lines.push(log_line),
+        Ordering::Equal => {
+            drop(log_line);
+            log_lines.push(log_overflow_log_line(max_log_lines, rt.unix_timestamp()));
+        },
+        Ordering::Greater => (),
+    }
+}
+
+fn append_sub_function_log_lines<RT: Runtime>(
+    rt: &RT,
+    parent_log_lines: &mut LogLines,
+    path: CanonicalizedComponentFunctionPath,
+    log_lines: LogLines,
+) {
+    let max_log_lines = *MAX_LOG_LINES_DATABASE_UDFS;
+    // Reserve one line for the overflow error.
+    if parent_log_lines.len() > max_log_lines - 1 {
+        return;
+    }
+    if parent_log_lines.len() + log_lines.len() > max_log_lines - 1 {
+        let allowed_length = max_log_lines - 1 - parent_log_lines.len();
+        parent_log_lines.push(LogLine::SubFunction {
+            path,
+            log_lines: log_lines.truncated(allowed_length),
+        });
+        parent_log_lines.push(log_overflow_log_line(max_log_lines, rt.unix_timestamp()));
+    } else {
+        parent_log_lines.push(LogLine::SubFunction { path, log_lines });
+    }
 }
 
 fn not_allowed_in_udf(name: &str, description: &str) -> ErrorMetadata {
@@ -295,6 +379,11 @@ impl<RT: Runtime> OpProvider for DatabaseUdfSyscallProvider<RT> {
 
     fn rng(&mut self) -> anyhow::Result<&mut ChaCha12Rng> {
         self.phase.rng()
+    }
+
+    fn record_generated_uuid(&mut self, uuid: [u8; 16]) -> anyhow::Result<()> {
+        self.host_operation_trace.record_generated_uuid(uuid);
+        Ok(())
     }
 
     fn crypto_rng(&mut self) -> anyhow::Result<super::crypto_rng::CryptoRng> {
@@ -422,7 +511,7 @@ impl<RT: Runtime> DatabaseUdfInnerProvider<RT> for DatabaseUdfSyscallProvider<RT
         &mut self,
         batch: AsyncSyscallBatch,
         udf_callback: impl UdfCallback<RT>,
-    ) -> Vec<anyhow::Result<String>> {
+    ) -> Vec<AsyncSyscallResult> {
         run_async_syscall_batch(self, batch, udf_callback).await
     }
 
@@ -444,6 +533,14 @@ impl<RT: Runtime> DatabaseUdfInnerProvider<RT> for DatabaseUdfSyscallProvider<RT
 
     fn reactor_depth(&self) -> usize {
         self.reactor_depth
+    }
+
+    fn clear_terminal_host_operation_error(&mut self) {
+        self.terminal_host_operation_error = None;
+    }
+
+    fn set_terminal_host_operation_error(&mut self, error: HostOperationErrorV1) {
+        self.terminal_host_operation_error = Some(error);
     }
 
     async fn initialize(&mut self, timeout: &mut Timeout<RT>) -> anyhow::Result<()> {
@@ -468,16 +565,17 @@ impl<RT: Runtime> DatabaseUdfInnerProvider<RT> for DatabaseUdfSyscallProvider<RT
         let user_execution_time = execution_time.elapsed;
 
         let success_result_value = result.as_ref().ok();
+        let path_for_logging = self.path.for_logging();
         let mut log_lines = self.log_lines;
         // System functions receive their arguments unparsed and check them in
         // JS, so arguments that don't parse (e.g. an array over the length
         // limit) have already failed the function before it did any work, and
         // there's nothing to warn about.
         if let Ok(parsed_args) =
-            parse_pending_udf_args(&self.path.udf_path, args.udf_args.clone().into_args()?)
+            parse_pending_udf_args(&path_for_logging.udf_path, args.udf_args.as_args()?)
         {
             add_warnings_to_log_lines(
-                &self.path.clone().for_logging(),
+                &path_for_logging,
                 &parsed_args,
                 execution_time,
                 self.phase.execution_size()?,
@@ -496,7 +594,7 @@ impl<RT: Runtime> DatabaseUdfInnerProvider<RT> for DatabaseUdfSyscallProvider<RT
         // TODO: Add num_writes and write_bandwidth to UdfOutcome,
         // and use them in log_mutation.
         let outcome = UdfOutcome {
-            path: self.path.for_logging(),
+            path: path_for_logging,
             arguments: args.udf_args,
             identity: args.identity,
             observed_identity: self.phase.observed_identity(),
@@ -511,8 +609,10 @@ impl<RT: Runtime> DatabaseUdfInnerProvider<RT> for DatabaseUdfSyscallProvider<RT
                 Ok(v) => Ok(JsonPackedValue::pack(v)),
                 Err(e) => Err(e),
             },
+            host_operation_error: self.terminal_host_operation_error,
+            host_operation_trace: self.host_operation_trace,
             syscall_trace: self.syscall_trace,
-            udf_server_version: args.udf_server_version,
+            udf_server_version: self.udf_server_version,
             memory_in_mb,
             user_execution_time: Some(user_execution_time),
         };
@@ -526,6 +626,30 @@ impl<RT: Runtime> DatabaseUdfInnerProvider<RT> for DatabaseUdfSyscallProvider<RT
 
     fn snoop_reads(&mut self) -> anyhow::Result<()> {
         self.phase.snoop_reads()
+    }
+
+    fn start_handler_read_capture(&mut self) -> anyhow::Result<()> {
+        self.phase.start_handler_read_capture()?;
+        self.handler_read_capture_started = true;
+        Ok(())
+    }
+
+    fn finish_handler_read_capture(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.handler_read_capture_started,
+            "Called finish_handler_read_capture before capture started"
+        );
+        self.phase.finish_handler_read_capture()?;
+        self.handler_read_capture_started = false;
+        Ok(())
+    }
+
+    fn handler_read_capture_enabled(&self) -> bool {
+        self.phase.handler_read_capture_enabled()
+    }
+
+    fn handler_read_capture_started(&self) -> bool {
+        self.handler_read_capture_started
     }
 
     async fn finish_snoop(
@@ -654,6 +778,10 @@ impl<'a, 'b, RT: Runtime> UdfCallback<RT> for RunUdf<'a, 'b, RT> {
             log_lines: nested_provider.syscall_provider.log_lines,
             journal: nested_provider.syscall_provider.next_journal,
             result: result?,
+            host_operation_error: nested_provider
+                .syscall_provider
+                .terminal_host_operation_error,
+            host_operation_trace: nested_provider.syscall_provider.host_operation_trace,
             syscall_trace: nested_provider.syscall_provider.syscall_trace,
         };
         let transaction = nested_provider.syscall_provider.phase.into_transaction()?;
@@ -674,7 +802,6 @@ pub struct DatabaseUdfArgs {
     pub rng_seed: [u8; 32],
     pub udf_args: SerializedArgs,
     pub identity: InertIdentity,
-    pub udf_server_version: Option<semver::Version>,
     pub reuse_context: bool,
 }
 
@@ -690,13 +817,15 @@ pub trait DatabaseUdfInnerProvider<RT: Runtime>:
         &mut self,
         batch: AsyncSyscallBatch,
         udf_callback: impl UdfCallback<RT>,
-    ) -> Vec<anyhow::Result<String>>;
+    ) -> Vec<AsyncSyscallResult>;
 
     fn rt(&self) -> &RT;
     fn path(&self) -> &ResolvedComponentFunctionPath;
     fn context_initialization_module(&self) -> Option<&CanonicalizedModulePath>;
     fn udf_type(&self) -> UdfType;
     fn reactor_depth(&self) -> usize;
+    fn clear_terminal_host_operation_error(&mut self);
+    fn set_terminal_host_operation_error(&mut self, error: HostOperationErrorV1);
     async fn initialize(&mut self, timeout: &mut Timeout<RT>) -> anyhow::Result<()>;
     fn begin_execution(
         &mut self,
@@ -711,6 +840,10 @@ pub trait DatabaseUdfInnerProvider<RT: Runtime>:
     ) -> anyhow::Result<Self::Outcome>;
 
     fn snoop_reads(&mut self) -> anyhow::Result<()>;
+    fn start_handler_read_capture(&mut self) -> anyhow::Result<()>;
+    fn finish_handler_read_capture(&mut self) -> anyhow::Result<()>;
+    fn handler_read_capture_enabled(&self) -> bool;
+    fn handler_read_capture_started(&self) -> bool;
     /// If `should_capture` is false, always returns None
     async fn finish_snoop(
         &mut self,
@@ -735,6 +868,10 @@ impl<RT: Runtime> DatabaseUdfEnvironment<RT> {
             context,
             environment_data,
             file_downloads,
+            trace_host_operations,
+            capture_handler_reads,
+            #[cfg(feature = "static-hermes-wasmtime-gate")]
+            shadow_work_guard,
         }: UdfRequest<RT>,
         reactor_depth: usize,
         client_id: String,
@@ -747,6 +884,7 @@ impl<RT: Runtime> DatabaseUdfEnvironment<RT> {
             module_loader,
             deployment,
             udf_runtime,
+            ..
         } = environment_data;
         let reuse_context = path_and_args.reuse_context(udf_type);
         let context_initialization_module = path_and_args
@@ -762,7 +900,7 @@ impl<RT: Runtime> DatabaseUdfEnvironment<RT> {
                     udf_type,
                     path,
                     context_initialization_module,
-                    udf_server_version: udf_server_version.clone(),
+                    udf_server_version,
 
                     phase: UdfPhase::new(
                         transaction,
@@ -770,6 +908,7 @@ impl<RT: Runtime> DatabaseUdfEnvironment<RT> {
                         module_loader.clone(),
                         default_system_env_vars,
                         component,
+                        capture_handler_reads,
                     ),
                     file_storage,
                     file_downloads,
@@ -783,9 +922,16 @@ impl<RT: Runtime> DatabaseUdfEnvironment<RT> {
                     next_journal: QueryJournal::new(),
 
                     syscall_trace: SyscallTrace::new(),
+                    host_operation_trace: trace_host_operations
+                        .then(HostOperationTrace::for_query_shadow)
+                        .unwrap_or_default(),
+                    terminal_host_operation_error: None,
+                    handler_read_capture_started: false,
                     context,
 
                     reactor_depth,
+                    #[cfg(feature = "static-hermes-wasmtime-gate")]
+                    shadow_work_guard,
                     deployment,
                     udf_runtime,
                     client_id,
@@ -798,10 +944,14 @@ impl<RT: Runtime> DatabaseUdfEnvironment<RT> {
                 rng_seed,
                 udf_args: arguments,
                 identity,
-                udf_server_version,
                 reuse_context,
             },
         )
+    }
+
+    #[cfg(all(test, feature = "static-hermes-wasmtime-gate"))]
+    pub(super) fn shadow_work_guard_for_test(&self) -> Option<Arc<OwnedSemaphorePermit>> {
+        self.syscall_provider.shadow_work_guard.clone()
     }
 }
 
@@ -833,7 +983,7 @@ where
             // reject the function for capacity reasons.
             _ = tx.send(());
         }
-        let (this, mut result, reusable_context) = executor
+        let (mut this, mut result, reusable_context) = executor
             .run_until(Self::run_nested(
                 &executor,
                 &args,
@@ -855,11 +1005,15 @@ where
         // environment.
         match handle.take_termination_error(&path_for_logging) {
             Ok(Ok(())) => (),
-            Ok(Err(e)) => result = Ok(Err(e)),
+            Ok(Err(e)) => {
+                this.syscall_provider.clear_terminal_host_operation_error();
+                result = Ok(Err(e));
+            },
             Err(e) => result = Err(e),
         }
         let result = result?;
         let reusable_context = if result.is_ok() {
+            this.syscall_provider.clear_terminal_host_operation_error();
             reusable_context
         } else {
             None
@@ -931,6 +1085,7 @@ where
             )
         };
         crate::execution_observation::record_runtime_reuse(context_read_set.is_some());
+        crate::execution_observation::record_v8_gc_support();
         let mut result = {
             let v8_scope = isolate_context.scope();
             let module = {
@@ -990,11 +1145,29 @@ where
         // to ensure the microtask queue is empty. Otherwise, JS from this request may
         // leak to a subsequent one on isolate reuse.
         isolate_context.checkpoint();
+        {
+            let v8_scope = isolate_context.scope();
+            let mut scope = RequestScope::<RT, Self>::enter(v8_scope);
+            if scope
+                .state()?
+                .environment
+                .syscall_provider
+                .handler_read_capture_started()
+            {
+                scope
+                    .state_mut()?
+                    .environment
+                    .syscall_provider
+                    .finish_handler_read_capture()?;
+            }
+        }
         // The final checkpoint can run user code and trigger termination after
         // `run_inner` performed its last check. Preserve that failure through the
         // context-save gate; the top-level request will extract the specific error.
+        let mut terminal_result_overridden = false;
         if let Err(e) = execution_handle.check_terminated() {
             result = Err(e);
+            terminal_result_overridden = true;
         }
         *isolate_clean = true;
 
@@ -1016,11 +1189,17 @@ where
         // would preserve request work that the next invocation cannot finish.
         let has_pending_syscalls =
             args.reuse_context && !request_state.environment.pending_syscalls.is_empty();
-        let this = request_state.environment;
+        let mut this = request_state.environment;
         // Override the returned result if we hit a termination error.
         match execution_handle.pop_context(request_state.context_id)? {
             Ok(()) => (),
-            Err(e) => result = Ok(Err(e)),
+            Err(e) => {
+                result = Ok(Err(e));
+                terminal_result_overridden = true;
+            },
+        }
+        if terminal_result_overridden {
+            this.syscall_provider.clear_terminal_host_operation_error();
         }
 
         // Database UDFs do not poll cancellation while synchronous JavaScript runs.
@@ -1271,6 +1450,11 @@ where
             Ok(None) => anyhow::bail!("Successful invocation returned None"),
             Err(e) => return Ok(Err(e)),
         };
+        // We consume this promise's rejection below, including host-operation
+        // attribution. Only other unhandled promises should terminate execution
+        // before that result is read.
+        promise.mark_as_handled();
+        let mut host_operation_rejections = Vec::new();
         loop {
             // Advance the user's promise as far as it can go by draining the microtask
             // queue.
@@ -1391,11 +1575,15 @@ where
             // queue.
             for (resolver, result) in resolvers.into_iter().zip(results.into_iter()) {
                 scope!(let result_scope, &mut *scope);
-                let result_v8 = match result {
-                    Ok(v) => Ok(serde_v8::to_v8(result_scope, v)?),
-                    Err(e) => match e.downcast::<UncatchableDeveloperError>() {
-                        // Ends the function before any JS sees this result,
-                        // which is what makes it uncatchable.
+                let AsyncSyscallResult {
+                    result,
+                    host_operation_error,
+                } = result;
+                // Uncatchable developer errors must terminate before either the
+                // ordinary rejection path or host-operation classification reaches JS.
+                let result = match result {
+                    Ok(value) => value.into_json_string(),
+                    Err(error) => match error.downcast::<UncatchableDeveloperError>() {
                         Ok(UncatchableDeveloperError { message }) => {
                             report_error_sync(&mut anyhow::anyhow!(
                                 "UncatchableDeveloperError: {message}"
@@ -1410,7 +1598,27 @@ where
                         Err(error) => Err(error),
                     },
                 };
-                resolve_promise(result_scope, resolver, result_v8)?;
+                if let Some(host_operation_error) = host_operation_error {
+                    let error =
+                        result.expect_err("host operation error marked a successful syscall");
+                    // Attribution must not replace ordinary rejection conversion: a nested
+                    // ConvexError can carry both custom data and a host-operation cause.
+                    // GetPromise can alias the resolver handle. Root a local before
+                    // resolve_promise consumes and drops the global resolver.
+                    let promise = v8::Local::new(result_scope, &resolver).get_promise(result_scope);
+                    resolve_promise(result_scope, resolver, Err(error))?;
+                    let exception = promise.result(result_scope);
+                    host_operation_rejections.push((
+                        v8::Global::new(result_scope, exception),
+                        host_operation_error,
+                    ));
+                } else {
+                    let result_v8 = match result {
+                        Ok(value) => Ok(serde_v8::to_v8(result_scope, value)?),
+                        Err(error) => Err(error),
+                    };
+                    resolve_promise(result_scope, resolver, result_v8)?;
+                }
             }
             handle.check_terminated()?;
         }
@@ -1451,7 +1659,21 @@ where
             },
             v8::PromiseState::Rejected => {
                 let e = promise.result(&scope);
-                Err(scope.format_traceback(e)?)
+                let host_operation_error = host_operation_error_cause::find_rejection_index(
+                    &mut scope,
+                    e,
+                    &host_operation_rejections,
+                )?
+                .map(|index| host_operation_rejections[index].1);
+                let error = scope.format_traceback(e)?;
+                if let Some(host_operation_error) = host_operation_error {
+                    scope
+                        .state_mut()?
+                        .environment
+                        .syscall_provider
+                        .set_terminal_host_operation_error(host_operation_error);
+                }
+                Err(error)
             },
         };
 
@@ -1512,17 +1734,15 @@ where
 }
 
 impl<RT: Runtime> DatabaseUdfSyscallProvider<RT> {
+    pub(crate) async fn initialize_static_hermes(
+        &mut self,
+        timeout: &mut Timeout<RT>,
+    ) -> anyhow::Result<()> {
+        self.phase.initialize_static_hermes(timeout).await
+    }
+
     pub fn emit_audit_log_line(&mut self, audit_log_line: AuditLogLine) -> anyhow::Result<()> {
-        let max_heap = *AUDIT_LOG_MAX_HEAP_SIZE_BYTES;
-        anyhow::ensure!(
-            self.audit_log_lines.heap_size() + audit_log_line.heap_size() <= max_heap,
-            ErrorMetadata::bad_request(
-                "AuditLogsExceedLimits",
-                "Audit logs exceed function execution limits",
-            )
-        );
-        self.audit_log_lines.push(audit_log_line);
-        Ok(())
+        append_audit_log_line(&mut self.audit_log_lines, audit_log_line)
     }
 
     /// Emit a warning-level log line to the developer's function logs.
@@ -1531,19 +1751,7 @@ impl<RT: Runtime> DatabaseUdfSyscallProvider<RT> {
     }
 
     pub fn emit_log_line(&mut self, log_line: LogLine) {
-        let max_log_lines = *MAX_LOG_LINES_DATABASE_UDFS;
-        // - 1 to reserve for the [ERROR] log line
-        match self.log_lines.len().cmp(&(max_log_lines - 1)) {
-            Ordering::Less => self.log_lines.push(log_line),
-            Ordering::Equal => {
-                drop(log_line);
-                // Note: accessing the current time here is still deterministic since
-                // we don't externalize the time to the function.
-                let log_line = log_overflow_log_line(max_log_lines, self.rt.unix_timestamp());
-                self.log_lines.push(log_line);
-            },
-            Ordering::Greater => (),
-        }
+        append_log_line(&self.rt, &mut self.log_lines, log_line);
     }
 
     pub fn emit_sub_function_log_lines(
@@ -1551,27 +1759,7 @@ impl<RT: Runtime> DatabaseUdfSyscallProvider<RT> {
         path: CanonicalizedComponentFunctionPath,
         log_lines: LogLines,
     ) {
-        let max_log_lines = *MAX_LOG_LINES_DATABASE_UDFS;
-        // -1 to reserve for the [ERROR] log line
-        if self.log_lines.len() > max_log_lines - 1 {
-            // We have previously exceeded the logging limit, so skip these logs.
-            return;
-        }
-        if self.log_lines.len() + log_lines.len() > max_log_lines - 1 {
-            // We are about to exceed the logging limit, so truncate the logs.
-            let allowed_length = max_log_lines - 1 - self.log_lines.len();
-            self.log_lines.push(LogLine::SubFunction {
-                path,
-                log_lines: log_lines.truncated(allowed_length),
-            });
-            // Note: accessing the current time here is still deterministic since
-            // we don't externalize the time to the function.
-            let log_line = log_overflow_log_line(max_log_lines, self.rt.unix_timestamp());
-            self.log_lines.push(log_line);
-        } else {
-            self.log_lines
-                .push(LogLine::SubFunction { path, log_lines });
-        }
+        append_sub_function_log_lines(&self.rt, &mut self.log_lines, path, log_lines)
     }
 }
 

@@ -15,6 +15,9 @@ ignored = ["js_build", "phf", "sha2", "walkdir"]
 doctest = false
 
 [features]
+# Keep the earlier Wasm provider available as an explicitly opt-in comparison
+# path while the generated Static Hermes gate remains separately controlled.
+wasm-udf = ["dep:wasm_runtime"]
 testing = [
     "common/testing",
     "database/testing",
@@ -32,12 +35,25 @@ testing = [
     "vector/testing",
     "udf/testing",
     "convex_macro/testing",
+    "dep:wasm-encoder",
+    "wasmtime?/cranelift",
+]
+static-hermes-wasmtime-gate = [
+    "dep:aws-lc-rs",
+    "dep:rayon",
+    "dep:ryu-js",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:wasmtime",
+    "dep:wasmparser",
+    "wasmtime?/cranelift",
 ]
 
 [dependencies]
 ada-url = { workspace = true }
 ai_gateway_jwt = { workspace = true }
 anyhow = { workspace = true }
+aws-lc-rs = { workspace = true, optional = true }
 async-broadcast = { workspace = true }
 async-recursion = { workspace = true }
 async-trait = { workspace = true }
@@ -68,6 +84,7 @@ metrics = { workspace = true }
 mime = { workspace = true }
 model = { workspace = true }
 multer = { workspace = true }
+packed_value = { workspace = true }
 parking_lot = { workspace = true }
 paste = { workspace = true }
 pb = { workspace = true }
@@ -76,21 +93,25 @@ prometheus = { workspace = true }
 proptest = { workspace = true, optional = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
+rayon = { workspace = true, optional = true }
 regex = { workspace = true }
 roles = { workspace = true }
 runtime = { workspace = true }
+ryu-js = { workspace = true, optional = true }
 scopeguard = { workspace = true }
 semver = { workspace = true }
 sentry = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_bytes = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
 slab = { workspace = true }
 sourcemap = { workspace = true }
 storage = { workspace = true }
 strum = { workspace = true }
 sync_types = { workspace = true }
 thiserror = { workspace = true }
+tempfile = { workspace = true, optional = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
@@ -100,6 +121,12 @@ usage_tracking = { workspace = true }
 uuid = { workspace = true }
 value = { workspace = true }
 vector = { workspace = true }
+wasm_runtime = { workspace = true, optional = true }
+wasm-encoder = { workspace = true, optional = true }
+# Keep the generated-runtime gate on its pinned engine while wasm_runtime
+# remains on the workspace Wasmtime/wasmtime-wasi pair.
+wasmtime = { git = "https://github.com/convex-in-prod/wasmtime", rev = "ba13bdffaa34c4cfa6af8ceb58275e761593a885", default-features = false, features = ["anyhow", "async", "runtime", "std", "gc-drc", "call-hook"], optional = true }
+wasmparser = { version = "=0.259.0", optional = true }
 webcrypto = { workspace = true }
 
 [target."cfg(not(windows))".dependencies]
@@ -136,6 +163,10 @@ udf = { workspace = true, features = ["testing"] }
 usage_tracking = { workspace = true, features = ["testing"] }
 value = { workspace = true, features = ["testing"] }
 vector = { workspace = true, features = ["testing"] }
+wasm-encoder = { workspace = true }
+# Runtime builds consume authenticated precompiled modules. Tests retain a
+# compiler and text parser for constructing exact fixture artifacts.
+wasmtime = { git = "https://github.com/convex-in-prod/wasmtime", rev = "ba13bdffaa34c4cfa6af8ceb58275e761593a885", default-features = false, features = ["anyhow", "async", "runtime", "std", "gc-drc", "cranelift", "wat"] }
 
 [[bench]]
 name = "new_context"
