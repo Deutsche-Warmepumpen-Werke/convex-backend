@@ -7437,6 +7437,7 @@ dependencies = [
  "storage",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "udf",
  "value",

@@ -242,6 +242,31 @@ pub struct PushMetrics {
     pub occ_stats: OccRetryStats,
 }
 
+pub(crate) async fn validate_native_resident_activation_in_tx<RT: Runtime>(
+    tx: &mut database::Transaction<RT>,
+    activation: Option<&model::source_packages::native::NativeResidentActivation>,
+) -> anyhow::Result<()> {
+    let latest = SourcePackageModel::new(tx, TableNamespace::Global)
+        .get_latest_record()
+        .await?;
+    let prior = latest
+        .as_ref()
+        .and_then(|package| package.native_resident.as_ref());
+    match activation {
+        Some(activation) => activation.validate_prior(prior),
+        None => {
+            anyhow::ensure!(
+                prior.is_none(),
+                ErrorMetadata::bad_request(
+                    "NativeResidentActivationRequired",
+                    "This deployment must explicitly retain or retire its selected native resident",
+                )
+            );
+            Ok(())
+        },
+    }
+}
+
 fn project_source_bytes(config: &ProjectConfig) -> anyhow::Result<usize> {
     let mut source_bytes = 0usize;
     for module in config
@@ -1189,8 +1214,28 @@ impl<RT: Runtime> Application<RT> {
         identity: Identity,
         operation: Option<&FinishPushOperation>,
         start_push: &StartPushResponse,
+        native_activation: Option<&model::source_packages::native::NativeResidentActivation>,
         force_node_cutover: bool,
     ) -> anyhow::Result<Option<(SerializedFinishPushDiff, Timestamp)>> {
+        // Native staging may force retirement before finish_push downloads the
+        // archives. Reject incompatible pushes before reserving that capacity.
+        anyhow::ensure!(
+            matches!(
+                start_push
+                    .component_definition_packages
+                    .get(&ComponentDefinitionPath::root()),
+                Some(PushSourcePackages::Combined(_))
+            ) && start_push
+                .component_definition_packages
+                .values()
+                .all(|packages| {
+                    !matches!(packages, PushSourcePackages::Split { node: Some(_), .. })
+                }),
+            ErrorMetadata::bad_request(
+                "InvalidSourcePackage",
+                "Restart the push with a combined root and isolate-only components."
+            )
+        );
         if operation.is_none() && !force_node_cutover {
             return Ok(None);
         }
@@ -1205,6 +1250,7 @@ impl<RT: Runtime> Application<RT> {
         }
         if force_node_cutover {
             // Reject stale preparation before a forced cutover can interrupt running work.
+            validate_native_resident_activation_in_tx(&mut tx, native_activation).await?;
             start_push.validate_environment_variables(&mut tx).await?;
         }
         Ok(None)
@@ -1217,12 +1263,29 @@ impl<RT: Runtime> Application<RT> {
         request_context: RequestContext,
         mut start_push: StartPushResponse,
         message: Option<PushMessage>,
+        native_resident_activation: Option<
+            model::source_packages::native::NativeResidentActivation,
+        >,
+        native_resident: &node_executor::native::NativeResidentSupervisor,
         force_node_cutover: bool,
         operation: Option<FinishPushOperation>,
     ) -> anyhow::Result<(SerializedFinishPushDiff, Timestamp)> {
         let prepared = operation
             .as_ref()
             .and_then(|operation| operation.prepared.as_ref());
+        // Selection is installed on the root definition below. The client
+        // round trip cannot redirect that package into a different component.
+        anyhow::ensure!(
+            start_push.app.definition_path.is_root()
+                && start_push
+                    .analysis
+                    .iter()
+                    .all(|(path, definition)| { path == &definition.definition.path }),
+            ErrorMetadata::bad_request(
+                "InvalidDeploymentComponentDefinition",
+                "Deployment component definitions do not match their source packages",
+            )
+        );
         // Resolve source bytes from this server's retained preparation or the
         // uploaded archive. Both paths still validate activation inputs below.
         let mut downloaded_source_packages = BTreeMap::new();
@@ -1238,6 +1301,8 @@ impl<RT: Runtime> Application<RT> {
                     "Restart the push with a combined root and isolate-only components."
                 )),
             };
+            // The client round trip cannot supply durable native selection.
+            source_package.native_resident = None;
             let package = if let Some(prepared) = prepared {
                 prepared
                     .packages
@@ -1280,9 +1345,9 @@ impl<RT: Runtime> Application<RT> {
         };
         let committed_pool_topology = start_push
             .component_definition_packages
-            .get(&ComponentDefinitionPath::root())
+            .get_mut(&ComponentDefinitionPath::root())
             .context("No source package for the root component")?
-            .combined_root()?
+            .combined_root_mut()?
             .node_executor_pool_topology
             .clone();
         // The response crossed a client round trip after start-push
@@ -1291,13 +1356,26 @@ impl<RT: Runtime> Application<RT> {
         // configured process budget.
         self.runner()
             .validate_node_executor_pool_topology(&committed_pool_topology)?;
-        // Preparation can outlive a competing edit. Recheck at
+
+        let root_definition_path = ComponentDefinitionPath::root();
+        if let Some(activation) = &native_resident_activation {
+            activation.validate()?;
+            start_push
+                .component_definition_packages
+                .get_mut(&root_definition_path)
+                .context("Missing root source package")?
+                .combined_root_mut()?
+                .native_resident = activation.target.clone();
+        }
+
+        // Preparation and native staging can outlive a competing edit. Recheck at
         // source admission and keep the transaction's OCC fences below.
         if let Some(replay) = self
             .validate_finish_before_admission(
                 identity.clone(),
                 operation.as_ref(),
                 &start_push,
+                native_resident_activation.as_ref(),
                 force_node_cutover,
             )
             .await?
@@ -1318,6 +1396,16 @@ impl<RT: Runtime> Application<RT> {
         }
 
         let finish_push_write_source = "finish_push";
+        // Capacity waits and post-commit Node drain must not hold this lock:
+        // another operator may need forced cutover to reclaim their surge owner.
+        let native_publication = self
+            .lock_native_resident_publication(
+                native_resident,
+                native_resident_activation
+                    .as_ref()
+                    .and_then(|activation| activation.application_contract.as_deref()),
+            )
+            .await?;
 
         let (diff, AuditedCommit { ts, .. }) = self
             .execute_audited_with_occ_retries(
@@ -1330,6 +1418,7 @@ impl<RT: Runtime> Application<RT> {
                     let start_push = &start_push;
                     let message = &message;
                     let request_context = &request_context;
+                    let native_resident_activation = &native_resident_activation;
                     async move {
                         // Reading the bounded receipt table participates in OCC.
                         // Concurrent retries cannot both activate this operation.
@@ -1338,6 +1427,11 @@ impl<RT: Runtime> Application<RT> {
                                 return Ok((FinishPushCommit::Replayed(diff, ts), vec![]));
                             }
                         }
+                        validate_native_resident_activation_in_tx(
+                            tx,
+                            native_resident_activation.as_ref(),
+                        )
+                        .await?;
                         start_push.validate_environment_variables(tx).await?;
                         let environment_variables =
                             EnvironmentVariablesModel::new(tx).get_all().await?;
@@ -1486,6 +1580,7 @@ impl<RT: Runtime> Application<RT> {
             },
         };
 
+        drop(native_publication);
         self.complete_node_executor_pool_cutover_after_commit(
             &committed_pool_topology,
             ts,
@@ -1635,6 +1730,7 @@ impl<RT: Runtime> Application<RT> {
         schema_id: Option<String>,
         node_dependencies: Option<Vec<NodeDependencyJson>>,
         node_version: Option<NodeVersion>,
+        native_resident: &node_executor::native::NativeResidentSupervisor,
         force_node_cutover: bool,
     ) -> anyhow::Result<(PushAnalytics, PushMetrics)> {
         use common::query_analysis_admission::{
@@ -1702,6 +1798,7 @@ impl<RT: Runtime> Application<RT> {
                 // Note: This is not transactional with the rest of the deploy to avoid keeping
                 // a transaction open for a long time.
                 let mut tx = self.begin(Identity::system()).await?;
+                validate_native_resident_activation_in_tx(&mut tx, None).await?;
                 let user_environment_variables =
                     EnvironmentVariablesModel::new(&mut tx).get_all().await?;
                 let system_env_var_overrides = system_env_var_overrides(&mut tx).await?;
@@ -1723,6 +1820,9 @@ impl<RT: Runtime> Application<RT> {
                         &committed_pool_topology,
                         force_node_cutover,
                     )
+                    .await?;
+                let native_publication = self
+                    .lock_native_resident_publication(native_resident, None)
                     .await?;
                 let (
                     ConfigMetadataAndSchema {
@@ -1747,6 +1847,7 @@ impl<RT: Runtime> Application<RT> {
                     )
                     .await?;
 
+                drop(native_publication);
                 self.complete_node_executor_pool_cutover_after_commit(
                     &committed_pool_topology,
                     commit_ts,
@@ -1773,6 +1874,24 @@ impl<RT: Runtime> Application<RT> {
                 ))
             })
             .await
+    }
+
+    async fn lock_native_resident_publication<'a>(
+        &self,
+        supervisor: &'a node_executor::native::NativeResidentSupervisor,
+        contract: Option<&str>,
+    ) -> anyhow::Result<tokio::sync::MutexGuard<'a, ()>> {
+        let guard = supervisor.publication_guard().await;
+        // A canceled HTTP caller can commit before notifying supervision. Read
+        // the durable head under the guard before trusting live compatibility.
+        let mut tx = self.begin(Identity::system()).await?;
+        let selected = SourcePackageModel::new(&mut tx, TableNamespace::Global)
+            .get_latest_record()
+            .await?
+            .and_then(|package| package.native_resident.clone());
+        supervisor.reconcile(selected, tx.into_token()?.ts())?;
+        supervisor.validate_publication_contract(contract)?;
+        Ok(guard)
     }
 }
 
@@ -2991,12 +3110,78 @@ mod deployment_receipt_tests {
             environment: model::source_packages::types::SourcePackageEnvironment::Combined,
             storage_key: "deployment-receipt-test".try_into().unwrap(),
             sha256: Sha256Digest::from([1; 32]),
+            native_resident: None,
             external_deps_package_id: None,
             package_size: Default::default(),
             node_version: None,
             node_default_memory_mb: None,
             node_executor_pool_topology: Default::default(),
         }
+    }
+
+    #[test]
+    fn native_selection_participates_in_publication_occ_and_rejects_omission() -> anyhow::Result<()>
+    {
+        use model::source_packages::native::{
+            NativeResidentActivation,
+            NativeResidentDescriptor,
+        };
+        let tokio = ProdRuntime::init_tokio()?;
+        let rt = ProdRuntime::new(&tokio);
+        tokio.block_on(async {
+            let db =
+                deployment_test_database(rt, Arc::new(sqlite::SqlitePersistence::new(":memory:")?))
+                    .await?;
+            model::initialize_application_system_tables(&db).await?;
+            let descriptor = NativeResidentDescriptor {
+                artifact_sha256: "a".repeat(64),
+                configuration_sha256: "b".repeat(64),
+                lifecycle_protocol: 1,
+                application_contract: "example-v1".into(),
+            };
+            let activation = NativeResidentActivation {
+                expected_prior: None,
+                target: Some(descriptor.clone()),
+                application_contract: Some("example-v1".into()),
+            };
+            let mut stale = db.begin_system().await?;
+            validate_native_resident_activation_in_tx(&mut stale, None).await?;
+            let mut native = db.begin_system().await?;
+            validate_native_resident_activation_in_tx(&mut native, Some(&activation)).await?;
+            let mut package = source();
+            package.native_resident = Some(descriptor.clone());
+            SourcePackageModel::new(&mut native, TableNamespace::Global)
+                .put(package)
+                .await?;
+            db.commit(native, "native_selection_test")
+                .await?;
+            SourcePackageModel::new(&mut stale, TableNamespace::Global)
+                .put(source())
+                .await?;
+            assert!(db
+                .commit(stale, "stale_native_selection_test")
+                .await
+                .unwrap_err()
+                .is_occ());
+            let mut tx = db.begin_system().await?;
+            assert!(validate_native_resident_activation_in_tx(&mut tx, None)
+                .await
+                .is_err());
+            assert!(
+                validate_native_resident_activation_in_tx(&mut tx, Some(&activation))
+                    .await
+                    .is_err()
+            );
+            let retain = NativeResidentActivation {
+                expected_prior: Some(descriptor.clone()),
+                target: Some(descriptor),
+                application_contract: Some("example-v1".into()),
+            };
+            validate_native_resident_activation_in_tx(&mut tx, Some(&retain)).await?;
+            drop(tx);
+            db.shutdown().await?;
+            anyhow::Ok(())
+        })
     }
 
     #[test]
