@@ -2,6 +2,7 @@
 #![feature(proc_macro_hygiene)]
 #![feature(impl_trait_in_assoc_type)]
 #![feature(try_blocks_heterogeneous)]
+mod cancellation;
 mod chunks;
 mod connection;
 mod connection_rate_limiter;
@@ -18,6 +19,7 @@ use std::{
     sync::Arc,
 };
 
+pub use cancellation::MySqlConnectionIdTopology;
 use common::{
     index::IndexKeyBytes,
     knobs::{

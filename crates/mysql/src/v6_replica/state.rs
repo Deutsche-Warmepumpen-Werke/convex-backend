@@ -114,65 +114,67 @@ pub(super) async fn register<RT: Runtime>(
     resume: Resume,
 ) -> anyhow::Result<bool> {
     let mut connection = pool.acquire("v6_replica_state_register", db_name).await?;
-    let mut tx = connection
+    connection
         .transaction(
             pool.cluster_name(),
+            "v6_replica_state_register",
             Some(mysql_async::IsolationLevel::ReadCommitted),
+            async |tx| {
+                let current = tx
+                    .exec_first(
+                        &format!(
+                            "SELECT {COLUMNS} FROM @db_name.v5_replica_handoffs WHERE \
+                             deployment_id = ? FOR UPDATE"
+                        ),
+                        vec![state.deployment_id.0.into()],
+                    )
+                    .await?
+                    .map(ReplicaHandoffState::from_row)
+                    .transpose()?;
+                let replay = match &current {
+                    Some(current) => {
+                        anyhow::ensure!(
+                            state.lease_ts > current.lease_ts,
+                            "replica already registered this writer or a newer writer"
+                        );
+                        !current.retired
+                            && current.same_source(state)
+                            && (current.clean_shutdown || resume == Resume::Verified)
+                    },
+                    None => resume == Resume::FreshSource,
+                };
+                if current.is_some() {
+                    tx.exec_drop(
+                        "UPDATE @db_name.v5_replica_handoffs SET lease_ts = ?, retired = ?, \
+                         clean_shutdown = FALSE WHERE deployment_id = ?",
+                        vec![
+                            state.lease_ts.into(),
+                            (!replay).into(),
+                            state.deployment_id.0.into(),
+                        ],
+                    )
+                    .await?;
+                } else {
+                    tx.exec_drop(
+                        &format!(
+                            "INSERT INTO @db_name.v5_replica_handoffs ({COLUMNS}) VALUES (?, ?, \
+                             ?, ?, ?, ?, FALSE)"
+                        ),
+                        vec![
+                            state.deployment_id.0.into(),
+                            state.cluster_name.clone().into(),
+                            state.db_name.clone().into(),
+                            state.instance_name.clone().into(),
+                            (!replay).into(),
+                            state.lease_ts.into(),
+                        ],
+                    )
+                    .await?;
+                }
+                Ok(replay)
+            },
         )
-        .await?;
-    let current = tx
-        .exec_first(
-            &format!(
-                "SELECT {COLUMNS} FROM @db_name.v5_replica_handoffs WHERE deployment_id = ? FOR \
-                 UPDATE"
-            ),
-            vec![state.deployment_id.0.into()],
-        )
-        .await?
-        .map(ReplicaHandoffState::from_row)
-        .transpose()?;
-    let replay = match &current {
-        Some(current) => {
-            anyhow::ensure!(
-                state.lease_ts > current.lease_ts,
-                "replica already registered this writer or a newer writer"
-            );
-            !current.retired
-                && current.same_source(state)
-                && (current.clean_shutdown || resume == Resume::Verified)
-        },
-        None => resume == Resume::FreshSource,
-    };
-    if current.is_some() {
-        tx.exec_drop(
-            "UPDATE @db_name.v5_replica_handoffs SET lease_ts = ?, retired = ?, clean_shutdown = \
-             FALSE WHERE deployment_id = ?",
-            vec![
-                state.lease_ts.into(),
-                (!replay).into(),
-                state.deployment_id.0.into(),
-            ],
-        )
-        .await?;
-    } else {
-        tx.exec_drop(
-            &format!(
-                "INSERT INTO @db_name.v5_replica_handoffs ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, \
-                 FALSE)"
-            ),
-            vec![
-                state.deployment_id.0.into(),
-                state.cluster_name.clone().into(),
-                state.db_name.clone().into(),
-                state.instance_name.clone().into(),
-                (!replay).into(),
-                state.lease_ts.into(),
-            ],
-        )
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(replay)
+        .await
 }
 
 /// Call after source writes have stopped and all replay has succeeded.
