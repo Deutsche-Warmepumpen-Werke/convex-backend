@@ -102,7 +102,7 @@ fixed monotonic deadline; callback errors and expiry are recorded before the
 generation is reaped. Forced replacement and emergency pressure or watchdog
 paths retain immediate termination authority.
 
-### Node.js 26 source-package metadata (upstream)
+### [Node.js 26 source-package metadata](node26_source_metadata/README.md) (upstream)
 
 - Purpose: accept and read Node.js 26 in existing source-package metadata.
 - Prerequisites: a compatible installed Node runtime for local actions; this patch
